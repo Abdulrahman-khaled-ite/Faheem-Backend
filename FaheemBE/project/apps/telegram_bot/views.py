@@ -2,6 +2,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status, permissions, viewsets
 from django.conf import settings
+from django.utils.crypto import constant_time_compare
 from .models import TelegramUser, StudentClaimRequest
 from .serializers import TelegramUserSerializer, StudentClaimRequestSerializer
 from .services import TelegramBotService
@@ -19,7 +20,7 @@ class TelegramWebhookView(APIView):
         expected_secret = settings.FAHEEM_CONFIG.get('TELEGRAM_WEBHOOK_SECRET')
         received_secret = request.headers.get('X-Telegram-Bot-Api-Secret-Token')
 
-        if expected_secret and received_secret != expected_secret:
+        if not expected_secret or not received_secret or not constant_time_compare(received_secret, expected_secret):
             return Response({'error': 'Unauthorized webhook secret'}, status=status.HTTP_403_FORBIDDEN)
 
         bot_service = TelegramBotService()

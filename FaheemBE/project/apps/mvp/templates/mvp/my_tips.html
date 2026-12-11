@@ -1,0 +1,43 @@
+{% extends "mvp/layout.html" %}
+{% block title %}نصائحي الدراسية · فهيم{% endblock %}
+{% block content %}
+<h1>نصائحي الدراسية</h1>
+<section class="sheet">
+    <h2>مسودة جديدة</h2>
+    <form method="post">
+        {% csrf_token %}
+        <label for="course">المقرر</label>
+        <select id="course" name="course" required>{% for course in courses %}<option value="{{ course.id }}">{{ course.name }}</option>{% endfor %}</select>
+        <label for="year">العام الأكاديمي</label>
+        <select id="year" name="year" required>{% for year in years %}<option value="{{ year.start_year }}">{{ year.label }}</option>{% endfor %}</select>
+        <label for="rights">مرجع حقوق النشر أو إذن المشاركة</label>
+        <input id="rights" name="rights" minlength="3" maxlength="150" dir="ltr" required>
+        <label for="title">العنوان</label><input id="title" name="title" minlength="3" maxlength="150" required>
+        <label for="body">النصيحة</label><textarea id="body" name="body" minlength="10" maxlength="2000" rows="5" required></textarea>
+        <button type="submit">حفظ المسودة</button>
+    </form>
+</section>
+{% for tip in tips %}
+    <section class="sheet">
+        <h2>{{ tip.title }}</h2>
+        {% if tip.state == 'draft' or tip.state == 'rejected' %}
+            <form method="post" action="{% url 'student_change_tip' tip.id %}">
+                {% csrf_token %}
+                <label for="title-{{ tip.id }}">العنوان</label>
+                <input id="title-{{ tip.id }}" name="title" value="{{ tip.title }}" minlength="3" maxlength="150" required>
+                <label for="body-{{ tip.id }}">النصيحة</label>
+                <textarea id="body-{{ tip.id }}" name="body" minlength="10" maxlength="2000" rows="5" required>{{ tip.body }}</textarea>
+                <button type="submit" name="action" value="edit">حفظ التعديل</button>
+            </form>
+            {% if tip.state == 'draft' %}
+                <form method="post" action="{% url 'student_change_tip' tip.id %}">{% csrf_token %}
+                    <button type="submit" name="action" value="submit">إرسال المسودة للمراجعة</button>
+                </form>
+            {% else %}<p>رُفضت النصيحة. يمكنك تعديلها وإعادة إرسالها.</p>{% endif %}
+        {% else %}
+            <p>{{ tip.body|linebreaksbr }}</p>
+            <p>{% if tip.state == 'published' %}منشورة{% elif tip.state == 'submitted' %}قيد المراجعة{% else %}أُزيلت من النشر{% endif %}</p>
+        {% endif %}
+    </section>
+{% endfor %}
+{% endblock %}

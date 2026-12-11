@@ -1,0 +1,343 @@
+import json
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import skipUnless
+from unittest.mock import Mock, call, patch
+
+import httpx
+from django.conf import settings
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.db import connection
+from django.test import SimpleTestCase, TestCase
+from django.utils.timezone import now
+
+from .. import operations
+from ..drive import DriveError, GoogleDrive, check_placement, verify_drive_configuration
+from ..support import digest, execute, insert, one, query
+from .test_publication import PublicationFixture
+
+
+_ROOT = "test-root"
+_DRIVE = "test-shared-drive"
+_FOLDER = "application/vnd.google-apps.folder"
+
+
+def metadata(provider_id, parent, *, mime="application/pdf", version=1):
+    return {"id": provider_id, "name": provider_id, "driveId": _DRIVE, "trashed": False,
+            "parents": [parent] if parent else [], "mimeType": mime, "version": str(version),
+            "size": "10", "createdTime": "2025-09-01T00:00:00Z",
+            "modifiedTime": f"2025-10-{version:02}T00:00:00Z"}
+
+
+class ManagedCopyPermissionTest(SimpleTestCase):
+    def test_drive_credentials_use_distinct_scopes_and_block_faculty_mutations(self):
+        config = {**settings.MVP_CONFIG, "faculty_drive_credentials": "faculty.json", "managed_drive_credentials": "managed.json"}
+        faculty = Mock(service_account_email="faculty@example.invalid", valid=True, token="synthetic-faculty")
+        managed = Mock(service_account_email="managed@example.invalid", valid=True, token="synthetic-managed")
+        with self.settings(MVP_CONFIG=config), patch("apps.mvp.drive.service_account.Credentials.from_service_account_file") as credential, \
+                patch("apps.mvp.drive.httpx.request") as request:
+            credential.side_effect = (faculty, managed, faculty)
+            drive = GoogleDrive()
+            drive._request("GET", "https://provider.invalid/faculty")
+            drive._request("GET", "https://provider.invalid/platform", True)
+            self.assertEqual([call("faculty.json", scopes=["https://www.googleapis.com/auth/drive.readonly"]),
+                              call("managed.json", scopes=["https://www.googleapis.com/auth/drive"]), call("faculty.json")],
+                             credential.call_args_list)
+            self.assertEqual(["Bearer synthetic-faculty", "Bearer synthetic-managed"],
+                             [item.kwargs["headers"]["Authorization"] for item in request.call_args_list])
+            with self.assertRaisesRegex(DriveError, "FACULTY_DRIVE_READ_ONLY"):
+                drive._request("DELETE", "https://provider.invalid/faculty")
+            self.assertEqual(2, request.call_count)
+
+            credential.side_effect = (faculty, faculty)
+            with self.assertRaisesRegex(DriveError, "DRIVE_IDENTITIES_MUST_DIFFER"):
+                GoogleDrive()._request("GET", "https://provider.invalid/platform", True)
+            self.assertEqual(2, request.call_count)
+
+    def test_download_budget_covers_credentials_metadata_and_media(self):
+        credential = Mock(valid=False)
+
+        def refresh(transport):
+            transport(url="https://provider.invalid/token", method="POST")
+            credential.valid = True
+
+        credential.refresh.side_effect = refresh
+        with patch("apps.mvp.drive.monotonic", side_effect=[100, 101, 109, 121]), \
+                patch("apps.mvp.drive.Request") as auth_transport, \
+                patch("apps.mvp.drive.httpx.request") as request, \
+                patch("apps.mvp.drive.httpx.stream") as stream:
+            drive = GoogleDrive(budget_seconds=20)
+            drive.credentials["managed"] = credential
+            request.return_value.json.return_value = metadata("copy", "managed-root")
+            drive.metadata("copy", managed=True)
+            self.assertEqual((5, 5), auth_transport.return_value.call_args.kwargs["timeout"])
+            self.assertEqual(11, request.call_args.kwargs["timeout"].read)
+            with self.assertRaisesRegex(DriveError, "DRIVE_REQUEST_DEADLINE_EXCEEDED"):
+                drive.bytes("copy", managed=True)
+            stream.assert_not_called()
+
+    def test_malformed_metadata_is_a_drive_error(self):
+        drive = GoogleDrive()
+        for body in (b"[]", b"null", b"malformed json"):
+            with self.subTest(body=body), patch.object(drive, "_request", return_value=httpx.Response(200, content=body)):
+                with self.assertRaisesRegex(DriveError, "DRIVE_METADATA_UNAVAILABLE"):
+                    drive.metadata("copy", managed=True)
+
+    def test_verification_checks_later_permission_pages_and_published_view(self):
+        principal = {"type": "user", "emailAddress": "managed@example.invalid"}
+        checksum = "a" * 64
+        drive = GoogleDrive()
+        first = {"permissions": [principal], "nextPageToken": "continuation"}
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "managed_drive_acl": [principal["emailAddress"]],
+                                       "managed_drive_folder": "managed-root"}), \
+                patch.object(drive, "metadata", return_value={**metadata("copy", "managed-root"), "sha256Checksum": checksum}), \
+                patch.object(drive, "_request") as request:
+            def reply(data):
+                return Mock(is_success=True, **{"json.return_value": data})
+
+            request.side_effect = [reply(first), reply({"permissions": [principal]})]
+            self.assertTrue(drive.verified_copy("copy", checksum, 10))
+            self.assertEqual("published", request.call_args_list[0].kwargs["params"]["includePermissionsForView"])
+            self.assertEqual("continuation", request.call_args_list[1].kwargs["params"]["pageToken"])
+            request.side_effect = [reply(first), reply({"permissions": [{"type": "anyone", "view": "published"}]})]
+            self.assertFalse(drive.verified_copy("copy", checksum, 10))
+            request.side_effect = [reply({"permissions": []})]
+            self.assertFalse(drive.verified_copy("copy", checksum, 10))
+
+
+@skipUnless(connection.vendor == "postgresql", "Drive boundary checks require PostgreSQL")
+class DriveDestinationTest(PublicationFixture, TestCase):
+    def setUp(self):
+        self.seed()
+        self.flags = {**settings.MVP_CONFIG, "faculty_drive_credentials": "faculty.json", "managed_drive_credentials": "managed.json",
+                      "managed_drive_folder": "platform-root", "managed_marks_year_folders": {"2025": "platform-year"},
+                      "managed_drive_acl": ["platform@example.invalid"]}
+        self.enterContext(self.settings(MVP_CONFIG=self.flags))
+        execute("UPDATE faheem_mvp.faculty_roots SET provider_drive_id=%s WHERE id=%s", (_DRIVE, _ROOT))
+        self.pdf = b"%PDF-synthetic"
+        self.objects = {
+            _ROOT: {**metadata(_ROOT, None, mime=_FOLDER),
+                    "capabilities": {"canListChildren": True, "canEdit": False, "canAddChildren": False}},
+            "platform-root": {**metadata("platform-root", None, mime=_FOLDER), "driveId": "platform-drive",
+                              "capabilities": {"canAddChildren": True}},
+            "platform-year": {**metadata("platform-year", "platform-root", mime=_FOLDER), "name": "2025-2026",
+                              "driveId": "platform-drive", "capabilities": {"canAddChildren": True}},
+            "copy-result": {**metadata("copy-result", "platform-year"), "driveId": "platform-drive",
+                            "size": len(self.pdf), "sha256Checksum": digest(self.pdf)},
+        }
+        self.permissions = {key: [{"type": "user", "emailAddress": "platform@example.invalid"}]
+                            for key in ("platform-root", "platform-year", "copy-result")}
+        self.drive = GoogleDrive()
+        self.requests = self.enterContext(patch.object(self.drive, "_request", side_effect=self._request))
+
+    def _request(self, method, url, managed=False, **kwargs):
+        path = url.split("/drive/v3/files", 1)[1].strip("/").split("/")
+        if method == "POST":
+            self.assertTrue(managed)
+            self.assertIn(b'"parents": ["platform-year"]', kwargs["content"])
+            return httpx.Response(200, json={"id": "copy-result"})
+        if method in {"PATCH", "DELETE"}:
+            self.assertTrue(managed)
+            self.assertEqual(["copy-result"], path)
+            if method == "PATCH":
+                self.assertEqual({"trashed": True}, kwargs["json"])
+                return httpx.Response(200, json={"trashed": True})
+            return httpx.Response(204)
+        self.assertEqual("GET", method)
+        if len(path) == 2 and path[-1] == "permissions":
+            self.assertTrue(managed)
+            return httpx.Response(200, json={"permissions": self.permissions[path[0]]})
+        if path == [""]:
+            if not managed:
+                self.assertEqual(1, kwargs["params"]["pageSize"])
+            return httpx.Response(200, json={"files": []})
+        self.assertEqual(path[0] != _ROOT, managed)
+        return httpx.Response(200, json=self.objects[path[0]])
+
+    def test_stage_verifies_both_destination_acls_before_sending_pdf(self):
+        for folder in ("platform-root", "platform-year"):
+            with self.subTest(folder=folder):
+                previous = self.permissions[folder]
+                self.permissions[folder] = [{"type": "anyone"}]
+                self.requests.reset_mock()
+                with self.assertRaisesRegex(DriveError, "MANAGED_DESTINATION_ACL_UNVERIFIED"):
+                    self.drive.stage_copy("operation", self.pdf, year=2025)
+                self.assertTrue(all(entry.args[0] == "GET" for entry in self.requests.call_args_list))
+                self.permissions[folder] = previous
+
+        self.requests.reset_mock()
+        self.assertEqual("copy-result", self.drive.stage_copy("operation", self.pdf, year=2025))
+        actions = [(item.args[0], item.args[1].rsplit("/files", 1)[1]) for item in self.requests.call_args_list]
+        self.assertLess(actions.index(("GET", "/platform-root/permissions")), actions.index(("POST", "")))
+        self.assertLess(actions.index(("GET", "/platform-year/permissions")), actions.index(("POST", "")))
+        self.assertGreater(actions.index(("GET", "/copy-result/permissions")), actions.index(("POST", "")))
+
+    def test_stage_and_delete_reject_shared_drive_overlap(self):
+        for key in ("platform-root", "platform-year", "copy-result"):
+            self.objects[key]["driveId"] = _DRIVE
+        for action in (lambda: self.drive.stage_copy("operation", self.pdf, year=2025),
+                       lambda: self.drive.delete_managed("copy-result")):
+            with self.assertRaisesRegex(DriveError, "DRIVE_STORAGE_OVERLAP"):
+                action()
+        self.assertTrue(all(entry.args[0] == "GET" for entry in self.requests.call_args_list))
+
+    def test_acl_drift_does_not_prevent_cleanup_inside_verified_managed_storage(self):
+        self.permissions["platform-year"] = [{"type": "anyone"}]
+        self.assertTrue(self.drive.delete_managed("copy-result"))
+        self.assertEqual(["PATCH", "DELETE"], [item.args[0] for item in self.requests.call_args_list if item.args[0] != "GET"])
+
+    def test_preflight_checks_approved_roots_and_reports_only_redacted_counts(self):
+        output = StringIO()
+        with patch("apps.mvp.drive.GoogleDrive", return_value=self.drive):
+            call_command("mvp", "drive-preflight", stdout=output)
+            self.assertEqual({"status": "verified", "faculty_roots_checked": 1, "managed_year_folders_checked": 1},
+                             json.loads(output.getvalue()))
+            self.assertTrue(all(entry.args[0] == "GET" for entry in self.requests.call_args_list))
+            self.objects[_ROOT]["capabilities"]["canEdit"] = True
+            with self.assertRaisesMessage(CommandError, "FACULTY_PROVIDER_ACCESS_NOT_READ_ONLY"):
+                call_command("mvp", "drive-preflight", stdout=StringIO())
+            self.objects[_ROOT]["capabilities"]["canEdit"] = False
+            self.objects["platform-year"]["capabilities"]["canAddChildren"] = False
+            with self.assertRaisesMessage(CommandError, "MANAGED_DESTINATION_NOT_WRITABLE"):
+                call_command("mvp", "drive-preflight", stdout=StringIO())
+
+
+@skipUnless(connection.vendor == "postgresql", "Drive sync requires PostgreSQL")
+class DriveSyncTest(PublicationFixture, TestCase):
+    def setUp(self):
+        self.seed()
+        directory = self.enterContext(TemporaryDirectory())
+        self.enterContext(self.settings(MVP_PRIVATE_ROOT=Path(directory),
+                                       MVP_CONFIG={**settings.MVP_CONFIG, "official_ingestion": True}))
+        execute("UPDATE faheem_mvp.faculty_roots SET provider_drive_id=%s WHERE id=%s", (_DRIVE, _ROOT))
+        self.root_metadata = metadata(_ROOT, None, mime=_FOLDER)
+        self.drive = Mock()
+        self.drive.metadata.return_value = self.root_metadata
+        self.drive.bytes.return_value = b"%PDF-test!"
+        self.drive.children.return_value = {"files": []}
+        self.enterContext(patch("apps.mvp.operations.GoogleDrive", return_value=self.drive))
+
+    @staticmethod
+    def allow_retry():
+        execute("UPDATE faheem_mvp.drive_scan_runs SET next_attempt_at=now()-interval '1 minute'")
+
+    def test_faculty_inventory_never_enters_a_managed_destination(self):
+        managed = metadata("configured-platform", _ROOT, mime=_FOLDER)
+        self.drive.children.return_value = {"files": [managed]}
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "managed_drive_folder": managed["id"]}):
+            operations.scan()
+            self.assertFalse(check_placement(self.drive, _ROOT, metadata("blocked-pdf", managed["id"])))
+        self.drive.children.assert_called_once_with(_ROOT, _DRIVE, None)
+        self.drive.bytes.assert_not_called()
+        self.assertEqual("MANAGED_STORAGE_EXCLUDED", one("""
+            SELECT reason FROM faheem_mvp.drive_file_dispositions WHERE root_id=%s AND provider_id=%s
+        """, (_ROOT, managed["id"]))["reason"])
+
+    def test_scan_prepares_marks_before_teaching_and_advances_one_aged_root(self):
+        teaching = ("first-teaching", "second-teaching")
+        for root in teaching:
+            insert("faculty_roots", {"id": root, "academic_year_id": self.year, "provider_drive_id": _DRIVE,
+                                    "evidence_ref": "synthetic", "approved_at": now()})
+        self.drive.metadata.side_effect = lambda root: metadata(root, None, mime=_FOLDER)
+        order = []
+        promote = False
+
+        def children(root, drive_id, page_token):
+            order.append(root)
+            if root == _ROOT:
+                return {"files": [metadata("official-pdf", _ROOT)]}
+            self.assertIsNotNone(one("SELECT 1 FROM faheem_mvp.processing_jobs WHERE scope_id=%s", (self.scope,)))
+            if promote and root == teaching[1] and page_token is None:
+                return {"files": [], "nextPageToken": "ordinary-page-two"}
+            return {"files": []}
+
+        self.drive.children.side_effect = children
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "content_publication": True}):
+            operations.scan()
+            self.assertEqual([_ROOT, *teaching], order)
+            execute("""
+                UPDATE faheem_mvp.drive_scan_runs
+                SET completed_at=now()-CASE WHEN root_id=%s THEN interval '25 minutes' ELSE interval '20 minutes' END
+                WHERE root_id=ANY(%s)
+            """, (teaching[1], list(teaching)))
+            order.clear()
+            promote = True
+            operations.scan()
+            self.assertEqual([teaching[1], _ROOT, teaching[0]], order)
+            self.assertEqual("ordinary-page-two", one("""
+                SELECT page_token FROM faheem_mvp.drive_scan_runs WHERE root_id=%s AND state='running'
+            """, (teaching[1],))["page_token"])
+            order.clear()
+            operations.scan(requested_only=True)
+            self.assertEqual([teaching[1]], order)
+            self.assertIsNone(one("SELECT 1 FROM faheem_mvp.drive_scan_runs WHERE root_id=%s AND state='running'", (teaching[1],)))
+
+    def test_failed_page_is_replayed_without_losing_earlier_observations(self):
+        first = metadata("first", _ROOT)
+        second = metadata("second", _ROOT, version=2)
+        outsider = metadata("wrong-root", "unapproved")
+        text = metadata("non-pdf", _ROOT, mime="text/plain")
+        first_page = {"files": [first, outsider, text], "nextPageToken": "page-two"}
+        second_page = {"files": [second]}
+        self.drive.children.side_effect = [first_page, second_page, second_page]
+        self.drive.bytes.side_effect = [b"%PDF-test!", DriveError("DRIVE_DOWNLOAD_RETRY"), b"%PDF-test!"]
+        operations.scan()
+        run = one("SELECT page_token,state,error_code FROM faheem_mvp.drive_scan_runs")
+        self.assertEqual({"page_token": "page-two", "state": "running", "error_code": "DRIVE_DOWNLOAD_RETRY"}, run)
+        self.assertEqual(0, one("SELECT count(*) AS count FROM faheem_mvp.processing_jobs")["count"])
+        self.assertEqual("unavailable", one("SELECT availability FROM faheem_mvp.drive_files WHERE provider_id='second'")["availability"])
+        self.allow_retry()
+        operations.scan(requested_only=True)
+        preferred = one("""
+            SELECT f.provider_id FROM faheem_mvp.processing_jobs j JOIN faheem_mvp.source_metadata_observations o
+            ON o.id=j.observation_id JOIN faheem_mvp.drive_files f ON f.id=o.file_id
+        """)
+        self.assertEqual("second", preferred["provider_id"])
+        self.assertEqual(2, one("SELECT count(*) AS count FROM faheem_mvp.source_metadata_observations")["count"])
+        self.assertIsNone(one("SELECT 1 FROM faheem_mvp.drive_files WHERE provider_id='wrong-root'"))
+        self.assertEqual([{"provider_id": "non-pdf", "reason": "UNSUPPORTED_MIME_TYPE"}],
+                         query("SELECT provider_id,reason FROM faheem_mvp.drive_file_dispositions"))
+        self.assertEqual([call(_ROOT, _DRIVE, None), call(_ROOT, _DRIVE, "page-two"), call(_ROOT, _DRIVE, "page-two")],
+                         self.drive.children.call_args_list)
+
+    def test_invalid_page_token_restarts_folder_and_reuses_durable_observations(self):
+        item = metadata("preexisting", _ROOT)
+        first = {"files": [item], "nextPageToken": "expired"}
+        self.drive.children.side_effect = [first, DriveError("DRIVE_PAGE_TOKEN_INVALID"), {"files": [item]}]
+        operations.scan()
+        run = one("SELECT state,pending_folders,page_token FROM faheem_mvp.drive_scan_runs")
+        self.assertEqual({"state": "running", "pending_folders": [_ROOT], "page_token": None}, run)
+        operations.scan(requested_only=True)
+        self.assertEqual("completed", one("SELECT state FROM faheem_mvp.drive_scan_runs")["state"])
+        self.drive.bytes.assert_called_once_with("preexisting")
+
+    def test_folder_move_during_listing_and_reconciliation_retry(self):
+        _, moved_id = self.observe("moved-pdf", 1)
+        self.observe("inside-pdf", 2)
+        folder = metadata("moving", _ROOT, mime=_FOLDER)
+        inside = metadata("inside-pdf", _ROOT, version=2)
+        metadata_by_id = {
+            _ROOT: self.root_metadata, "moving": metadata("moving", "outside", mime=_FOLDER),
+            "outside": metadata("outside", None, mime=_FOLDER), "moved-pdf": metadata("moved-pdf", "moving"),
+        }
+
+        def read_metadata(provider_id):
+            if provider_id == "inside-pdf" and provider_id not in metadata_by_id:
+                raise DriveError("DRIVE_METADATA_UNAVAILABLE")
+            return metadata_by_id.get(provider_id)
+
+        self.drive.children.return_value = {"files": [folder]}
+        self.drive.metadata.side_effect = read_metadata
+        operations.scan()
+        run = one("SELECT state,reconcile_after_id FROM faheem_mvp.drive_scan_runs")
+        self.assertEqual({"state": "running", "reconcile_after_id": moved_id}, run)
+        self.assertEqual("withdrawn", one("SELECT availability FROM faheem_mvp.drive_files WHERE id=%s", (moved_id,))["availability"])
+        self.drive.reset_mock()
+        metadata_by_id["inside-pdf"] = inside
+        self.allow_retry()
+        operations.scan(requested_only=True)
+        self.assertEqual("completed", one("SELECT state FROM faheem_mvp.drive_scan_runs")["state"])
+        self.drive.children.assert_not_called()
+        self.assertEqual([call(_ROOT), call("inside-pdf")], self.drive.metadata.call_args_list)

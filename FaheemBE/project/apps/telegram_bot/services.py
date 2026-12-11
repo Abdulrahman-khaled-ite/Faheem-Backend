@@ -231,13 +231,7 @@ class TelegramBotService:
         """بدء معالج الرفع التفاعلي مع التحقق من الهوية والصلاحيات."""
         # 1. التحقق من صلاحية المشرف
         if tg_user.role != UserRole.ADMIN:
-            tg_user.active_wizard_state = {'step': 'WAITING_ADMIN_CODE'}
-            tg_user.save(update_fields=['active_wizard_state'])
-            msg = (
-                "🔐 **التحقق من صلاحيات المشرف (Authorization)**\n\n"
-                "هذا المسار مخصص للمشرفين وممثلي المواد لرفع المحتوى والعلامات إلى Google Drive.\n"
-                "يرجى إرسال **رمز/كود التحقق** الخاص بالمشرفين للمصادقة وتأكيد صلاحية حسابك:"
-            )
+            msg = "هذا الإجراء مخصّص للمشرفين المفوّضين."
             self.send_message(chat_id, msg)
             return msg
 
@@ -245,23 +239,12 @@ class TelegramBotService:
         return self._show_wizard_step_target(tg_user, chat_id)
 
     def _handle_admin_auth_code(self, tg_user: TelegramUser, chat_id: int, code_input: str) -> str:
-        """التحقق من كود المصادقة وترقية المستخدم لمشرف."""
-        expected_passcode = settings.FAHEEM_CONFIG.get('TELEGRAM_ADMIN_PASSCODE', 'FaheemAdmin2026')
-
-        if code_input.strip() == expected_passcode.strip():
-            tg_user.role = UserRole.ADMIN
-            tg_user.is_verified = True
-            tg_user.active_wizard_state = {}
-            tg_user.save(update_fields=['role', 'is_verified', 'active_wizard_state'])
-
-            self.send_message(chat_id, "✅ **تم التحقق من هويتك كمشرف بنجاح!** مرحباً بك في لوحة الرفع الذكية.")
-            return self._show_wizard_step_target(tg_user, chat_id)
-        else:
-            msg = "❌ **كود التحقق غير صحيح.** الوصول مرفوض. أرسل /start للعودة."
-            tg_user.active_wizard_state = {}
-            tg_user.save(update_fields=['active_wizard_state'])
-            self.send_message(chat_id, msg)
-            return msg
+        """إغلاق حالة التحقق القديمة عند استئناف محادثة سابقة."""
+        tg_user.active_wizard_state = {}
+        tg_user.save(update_fields=['active_wizard_state'])
+        msg = "تُدار صلاحيات المشرفين من حساب المشرف العام."
+        self.send_message(chat_id, msg)
+        return msg
 
     def _show_wizard_step_target(self, tg_user: TelegramUser, chat_id: int) -> str:
         """الخطوة (أ): تحديد ماذا يريد المستخدم أن يرفع."""

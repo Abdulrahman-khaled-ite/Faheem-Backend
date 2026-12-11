@@ -1,0 +1,26 @@
+{% extends "mvp/layout.html" %}
+{% block title %}مساهماتي · فهيم{% endblock %}
+{% block content %}
+<h1>مساهماتي</h1>
+<section class="sheet">
+    <p>أرسل ملف PDF في محادثتك الخاصة مع بوت فهيم باستخدام أمر <bdi>/contribute</bdi>.</p>
+    <ul class="resources">
+        {% for item in history.items %}
+            <li>
+                <strong>{{ item.title }}</strong><small>{{ item.course }}</small>
+                {% if item.state == 'submitted' %}قيد المراجعة
+                {% elif item.state == 'approved' %}معتمدة وقيد النشر
+                {% elif item.state == 'rejected' %}مرفوضة
+                {% elif item.state == 'withdrawn' %}أُزيلت من النشر
+                {% elif item.material_id %}<a href="{% url 'student_download' item.material_id %}">عرض المساهمة المنشورة</a>
+                {% endif %}
+            </li>
+        {% empty %}<li>لا توجد مساهمات.</li>
+        {% endfor %}
+    </ul>
+    <nav aria-label="صفحات المساهمات">
+        {% if history.page > 1 %}<a href="?page={{ history.page|add:'-1' }}">الصفحة السابقة</a>{% endif %}
+        {% if history.has_more %}<a href="?page={{ history.page|add:'1' }}">الصفحة التالية</a>{% endif %}
+    </nav>
+</section>
+{% endblock %}

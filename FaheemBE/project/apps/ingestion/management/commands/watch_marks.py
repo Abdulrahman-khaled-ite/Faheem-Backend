@@ -1,4 +1,5 @@
-from django.core.management.base import BaseCommand
+from django.conf import settings
+from django.core.management.base import BaseCommand, CommandError
 from apps.ingestion.marks_watcher import MarksWatcherService
 from apps.operations.services import OutboxDispatcherService
 
@@ -12,6 +13,8 @@ class Command(BaseCommand):
         parser.add_argument('--course', type=str, default='مقرر جامعي', help='اسم المقرر عند التنزيل من رابط')
 
     def handle(self, *args, **options):
+        if not settings.DEBUG or not settings.LEGACY_FAHEEM_ENABLED:
+            raise CommandError("Run 'python manage.py mvp scan' for official marks.")
         self.stdout.write("⏳ جارٍ فحص مصادر علامات الكلية للتحقق من صدور نتائج جديدة...")
 
         url = options.get('url')

@@ -1,0 +1,36 @@
+{% if items %}
+    <ul class="resource-directory">
+        {% for item in items %}
+            <li class="resource-entry">
+                <div>
+                    {% if item.url %}
+                        <a class="resource-title" href="{{ item.url }}" rel="noreferrer"><bdi>{{ item.title }}</bdi></a>
+                        <small>الموقع المعتمد · <bdi>{{ item.software_host }}</bdi></small>
+                    {% else %}
+                        <a class="resource-title" href="{% url 'student_download' item.material_id %}?preview=1"><bdi>{{ item.title }}</bdi></a>
+                        <small><bdi>{{ item.attribution }}</bdi>{% if item.academic_year %} · <bdi>{{ item.academic_year }}</bdi>{% endif %}</small>
+                    {% endif %}
+                    {% if directory %}<small><a href="{% url 'student_zanqa' item.course_id %}"><bdi>{{ item.course }}</bdi></a></small>{% endif %}
+                    {% if item.description %}<p dir="auto">{{ item.description }}</p>{% endif %}
+                </div>
+                {% if item.software_platform or item.software_version or item.software_requirements %}
+                    <dl class="resource-facts">
+                        {% if item.software_platform %}<div><dt>المنصّة</dt><dd dir="auto">{{ item.software_platform }}</dd></div>{% endif %}
+                        {% if item.software_version %}<div><dt>الإصدار</dt><dd><bdi>{{ item.software_version }}</bdi></dd></div>{% endif %}
+                        {% if item.software_requirements %}<div><dt>المتطلبات</dt><dd dir="auto">{{ item.software_requirements }}</dd></div>{% endif %}
+                    </dl>
+                {% endif %}
+            </li>
+        {% endfor %}
+    </ul>
+{% elif resource_filters.q or resource_filters.academic_year_id or resource_filters.course_id %}
+    <p>لا توجد موارد تطابق خيارات البحث.</p>
+{% else %}
+    <p>لا توجد موارد معتمدة هنا بعد.</p>
+{% endif %}
+{% if previous_url or next_url %}
+    <nav class="resource-pages" aria-label="صفحات الموارد">
+        {% if previous_url %}<a href="{{ previous_url }}#resource-results" rel="prev">الموارد السابقة</a>{% endif %}
+        {% if next_url %}<a href="{{ next_url }}#resource-results" rel="next">الموارد التالية</a>{% endif %}
+    </nav>
+{% endif %}

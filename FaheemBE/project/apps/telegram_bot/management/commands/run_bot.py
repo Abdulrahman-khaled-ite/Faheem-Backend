@@ -1,6 +1,6 @@
 import time
 import requests
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.conf import settings
 from apps.telegram_bot.services import TelegramBotService
 
@@ -9,6 +9,9 @@ class Command(BaseCommand):
     help = "تشغيل بوت تليغرام محلياً بنمط الـ Long-Polling (بدون الحاجة لـ Webhook أو نطاق عام)"
 
     def handle(self, *args, **options):
+        if not settings.DEBUG or not settings.LEGACY_FAHEEM_ENABLED:
+            raise CommandError("Run 'python manage.py mvp telegram' for queued Telegram updates.")
+
         bot_service = TelegramBotService()
         if not bot_service.url:
             self.stderr.write(self.style.ERROR(
@@ -20,12 +23,14 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS("🚀 بدء تشغيل بوت تليغرام بنمط Long-Polling..."))
         self.stdout.write("اضغط Ctrl+C لإيقاف البوت في أي وقت.")
 
-        # حذف أي webhook سابق لضمان عمل الـ polling بدون تعارض
         try:
-            requests.post(f"{bot_service.url}/deleteWebhook", timeout=5)
-            self.stdout.write("✔ تم إلغاء أي Webhook سابق لتفعيل الـ Polling المباشر.")
-        except Exception as e:
-            self.stderr.write(f"تحذير أثناء حذف الـ Webhook: {e}")
+            response = requests.get(f"{bot_service.url}/getWebhookInfo", timeout=5)
+            response.raise_for_status()
+            state = response.json()
+        except (requests.RequestException, ValueError):
+            raise CommandError("Telegram webhook state could not be verified.") from None
+        if state.get('ok') is not True or state.get('result', {}).get('url'):
+            raise CommandError("Use a separate local bot without an active webhook.")
 
         offset = 0
         while True:
@@ -38,10 +43,9 @@ class Command(BaseCommand):
                     data = resp.json()
                     for update in data.get('result', []):
                         update_id = update['update_id']
-                        offset = update_id + 1
-
                         # معالجة التحديث عبر نفس منطق البوت المعتمد
                         bot_service.handle_webhook_update(update)
+                        offset = update_id + 1
                         self.stdout.write(f"📥 تم استقبال ومعالجة تحديث رقم: {update_id}")
 
                 time.sleep(0.5)
@@ -49,6 +53,6 @@ class Command(BaseCommand):
             except KeyboardInterrupt:
                 self.stdout.write(self.style.WARNING("\n🛑 تم إيقاف البوت."))
                 break
-            except Exception as ex:
-                self.stderr.write(f"خطأ في الاتصال بتليغرام: {ex}")
+            except (requests.RequestException, ValueError):
+                self.stderr.write("تعذّر الاتصال بتليغرام.")
                 time.sleep(3)

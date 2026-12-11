@@ -1,0 +1,15 @@
+{% extends "mvp/layout.html" %}
+{% block title %}حالة إرسال التقرير · فهيم{% endblock %}
+{% block content %}
+<h1>إرسال التقرير إلى تيليغرام</h1>
+<section class="sheet" aria-label="حالة الإرسال">
+    <p role="status">
+        {% if report.state == 'sent' %}أُرسل التقرير إلى حساب تيليغرام المرتبط.
+        {% elif report.state == 'failed' %}تعذّر إرسال التقرير.
+        {% elif report.state == 'unknown' %}تعذّر تأكيد حالة الإرسال. تحقق من محادثتك مع البوت.
+        {% else %}التقرير قيد الإعداد والإرسال. حدّث الصفحة للتحقق من حالته.
+        {% endif %}
+    </p>
+    <p><a href="{% url 'student_home' %}">العودة إلى السجل الدراسي</a></p>
+</section>
+{% endblock %}

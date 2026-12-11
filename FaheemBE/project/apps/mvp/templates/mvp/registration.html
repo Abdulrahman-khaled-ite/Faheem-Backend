@@ -1,0 +1,40 @@
+{% extends "mvp/layout.html" %}
+
+{% block title %}إنشاء حساب طالب · فهيم{% endblock %}
+
+{% block content %}
+<header class="page-heading"><h1>إنشاء حساب طالب</h1></header>
+<section class="sheet sign-in">
+    {% if telegram_onboarding %}
+        <form action="{% url 'student_telegram_register' %}" method="post">
+            {% csrf_token %}
+            <label for="token">رمز إتمام التسجيل من محادثتك الخاصة مع بوت فهيم</label>
+            <input id="token" name="token" dir="ltr" autocomplete="one-time-code" minlength="64" maxlength="64" required>
+            <label for="telegram-name">الاسم الكامل</label>
+            <input id="telegram-name" name="name" autocomplete="name" maxlength="150" required>
+            <label for="telegram-password">كلمة المرور</label>
+            <input id="telegram-password" name="password" type="password" autocomplete="new-password" minlength="12" maxlength="72" required>
+            <button type="submit">إنشاء الحساب وربطه بتيليغرام</button>
+        </form>
+    {% else %}
+    <form action="{% url 'student_register_challenge' %}" method="post">
+        {% csrf_token %}
+        <label for="phone">رقم الهاتف السوري</label>
+        <input id="phone" name="phone" type="tel" dir="ltr" maxlength="15" required>
+        <button type="submit">بدء التحقق من الهاتف</button>
+    </form>
+    {% if pending %}
+        <form action="{% url 'student_register' %}" method="post">
+            {% csrf_token %}
+            <label for="name">الاسم الكامل</label>
+            <input id="name" name="name" autocomplete="name" maxlength="150" required>
+            <label for="proof">رمز التحقق</label>
+            <input id="proof" name="proof" autocomplete="one-time-code" maxlength="150" required>
+            <label for="password">كلمة المرور</label>
+            <input id="password" name="password" type="password" autocomplete="new-password" minlength="12" required>
+            <button type="submit">إنشاء الحساب</button>
+        </form>
+    {% endif %}
+    {% endif %}
+</section>
+{% endblock %}

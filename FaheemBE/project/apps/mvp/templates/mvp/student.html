@@ -1,0 +1,130 @@
+{% extends "mvp/layout.html" %}
+
+{% block title %}السجل الدراسي · فهيم{% endblock %}
+
+{% block content %}
+<header class="page-heading">
+    <p>كلية الهندسة المعلوماتية</p>
+    <h1>السجل الدراسي</h1>
+</header>
+{% if not profile %}
+    <section class="sheet sign-in" aria-labelledby="login-title">
+        <h2 id="login-title">تسجيل الدخول</h2>
+        <form method="post" action="{% url 'student_login' %}">
+            {% csrf_token %}
+            <label for="phone">رقم الهاتف السوري</label>
+            <input id="phone" name="phone" dir="ltr" type="tel" autocomplete="username" placeholder="09xxxxxxxx" maxlength="15" required{% if invalid_login %} aria-describedby="login-error"{% endif %}>
+            <label for="password">كلمة المرور</label>
+            <input id="password" name="password" dir="ltr" type="password" autocomplete="current-password" required{% if invalid_login %} aria-describedby="login-error"{% endif %}>
+            {% if invalid_login %} <p id="login-error" role="alert">تحقّق من رقم الهاتف وكلمة المرور.</p> {% endif %}
+            <button type="submit">دخول</button>
+        </form>
+        <p><a href="{% url 'student_recovery' %}">استعادة كلمة المرور</a></p>
+        {% if can_register %}
+            <p><a href="{% url 'student_register' %}">إنشاء حساب طالب</a></p>
+        {% endif %}
+    </section>
+{% else %}
+    <div class="columns">
+        <section class="sheet record" aria-labelledby="marks-title">
+            <div class="section-head">
+                <h2 id="marks-title" tabindex="-1">النتائج المنشورة</h2>
+                {% if academic and academic.pagination.published %}
+                    <a href="{% url 'student_report' %}">عرض كشف العلامات</a>
+                {% endif %}
+            </div>
+            {% if not academic %}
+                <p role="status">عرض النتائج غير متاح حالياً.</p>
+            {% elif not academic.record %}
+                <p role="status">حسابك بانتظار ربطه بسجل أكاديمي موثّق.</p>
+            {% else %}
+                {% for year, rows in periods %}
+                    <section class="period">
+                        <h3><bdi>{{ year }}</bdi></h3>
+                        <ul aria-label="علامات {{ year }}">
+                            {% for row in rows %}
+                                <li>
+                                    <div><strong>{{ row.course }}</strong><small>{{ row.session }} {% if row.phase == 'updating' %} · قيد التحديث {% endif %}</small></div>
+                                    <a class="mark" href="{% url 'student_scope_report' row.scope_id %}">
+                                        <bdi>{{ row.final_mark|default_if_none:"قيد التحقق" }}</bdi>
+                                        <span class="visually-hidden">إشعار نتيجة {{ row.course }} · {{ year }} · {{ row.session }}</span>
+                                    </a>
+                                </li>
+                            {% endfor %}
+                        </ul>
+                    </section>
+                {% endfor %}
+                {% for pending in academic.pending %}
+                    <p role="status">{{ pending.course }} · قيد التحقق</p>
+                {% endfor %}
+                {% if not academic.pagination.total %}
+                    <p>لا توجد نتائج منشورة لحسابك.</p>
+                {% elif not academic.attempts and not academic.pending %}
+                    <p>لا توجد نتائج في هذه الصفحة. <a href="{% url 'student_home' %}#marks-title">الصفحة الأولى</a></p>
+                {% endif %}
+                {% if academic.pagination.previous or academic.pagination.next %}
+                    <nav aria-label="صفحات النتائج">
+                        {% if academic.pagination.previous %}
+                            <a href="?page={{ academic.pagination.previous }}#marks-title" rel="prev">النتائج السابقة</a>
+                        {% endif %}
+                        {% if academic.pagination.next %}
+                            <a href="?page={{ academic.pagination.next }}#marks-title" rel="next">النتائج التالية</a>
+                        {% endif %}
+                    </nav>
+                {% endif %}
+                {% if academic.evaluation.result.cumulative %}
+                    <p>المعدل التراكمي <strong><bdi>{{ academic.evaluation.result.cumulative }}</bdi></strong></p>
+                {% elif academic.evaluation.state == 'pending' %}
+                    <p role="status">التقييم الدراسي قيد التحديث.</p>
+                    {% if academic.evaluation.previous_result.cumulative %}
+                        <p>المعدل التراكمي السابق <strong><bdi>{{ academic.evaluation.previous_result.cumulative }}</bdi></strong>
+                            <time datetime="{{ academic.evaluation.computed_at|date:'c' }}">{{ academic.evaluation.computed_at|date:'Y-m-d' }}</time></p>
+                    {% endif %}
+                {% endif %}
+                {% include 'mvp/progress.html' with progress=academic.progress %}
+                {% include 'mvp/academic_periods.html' with periods=academic.academic_periods %}
+            {% endif %}
+        </section>
+        <aside class="sheet account" aria-labelledby="account-title">
+            <h2 id="account-title">حسابي</h2>
+            <p>{{ profile.display_name }}<br><bdi>{{ profile.phone }}</bdi></p>
+            <details>
+                <summary>تغيير كلمة المرور</summary>
+                <form method="post" action="{% url 'student_password' %}">
+                    {% csrf_token %}
+                    <label for="current-password">كلمة المرور الحالية</label>
+                    <input id="current-password" name="current" type="password" autocomplete="current-password" required>
+                    <label for="new-password">كلمة المرور الجديدة (12 حرفاً على الأقل)</label>
+                    <input id="new-password" name="password" type="password" autocomplete="new-password" minlength="12" required>
+                    <button type="submit">تغيير كلمة المرور وتسجيل الخروج</button>
+                </form>
+            </details>
+            {% if telegram_bound %}
+                <form action="{% url 'student_telegram_unbind' %}" method="post">
+                    {% csrf_token %}
+                    <label for="unbind-password">كلمة المرور لإلغاء ربط تيليغرام</label>
+                    <input id="unbind-password" name="password" type="password" autocomplete="current-password" required>
+                    <button class="second" type="submit">إلغاء ربط تيليغرام</button>
+                </form>
+            {% else %}
+                <form action="{% url 'student_telegram_code' %}" method="post">{% csrf_token %} <button class="second" type="submit">إنشاء رمز ربط تيليغرام</button></form>
+            {% endif %}
+            {% if telegram_code %}
+                <p>أرسل هذا الأمر إلى بوت فهيم خلال عشر دقائق.</p>
+                <code dir="ltr">/bind {{ telegram_code }}</code>
+            {% endif %}
+            {% if can_claim and academic.record.provenance != 'faculty' %}
+                <p><a href="{% url 'student_claim_candidates' %}">البحث عن سجلي الأكاديمي</a></p>
+                <form action="{% url 'student_claim' %}" method="post">
+                    {% csrf_token %}
+                    <label for="claim-code">رمز طلب الربط الأكاديمي</label>
+                    <input id="claim-code" name="code" minlength="64" maxlength="64" dir="ltr" required>
+                    <button class="second" type="submit">إرسال طلب الربط</button>
+                </form>
+                {% if claim_requested %} <p role="status">طلب الربط قيد المراجعة.</p> {% endif %}
+            {% endif %}
+            <form action="{% url 'student_logout' %}" method="post">{% csrf_token %} <button class="second" type="submit">تسجيل الخروج</button></form>
+        </aside>
+    </div>
+{% endif %}
+{% endblock %}

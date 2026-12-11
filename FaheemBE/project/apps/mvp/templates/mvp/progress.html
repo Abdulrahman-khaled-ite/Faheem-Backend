@@ -1,0 +1,17 @@
+{% if progress %}
+    <section aria-labelledby="progress-title">
+        <h2 id="progress-title">تطوّر نتائج المقررات</h2>
+        <p>متوسط أحدث علامة رقمية لكل مقرر في كل عام أكاديمي.</p>
+        <ul class="progress">
+            {% for point in progress %}
+                <li>
+                    <bdi>{{ point.year }}</bdi> · <strong><bdi>{{ point.mean }}%</bdi></strong>
+                    <div class="progress-track" aria-hidden="true">
+                        <div class="progress-mark" style="width: {{ point.mean|floatformat:'2u' }}%"></div>
+                    </div>
+                    <small>الأدنى <bdi>{{ point.lowest }}</bdi> · الأعلى <bdi>{{ point.highest }}</bdi> · عدد المقررات <bdi>{{ point.courses }}</bdi></small>
+                </li>
+            {% endfor %}
+        </ul>
+    </section>
+{% endif %}

@@ -1,0 +1,595 @@
+import hmac
+import re
+import secrets
+import unicodedata
+from datetime import timedelta
+from typing import Protocol
+from uuid import uuid4
+
+import bcrypt
+import httpx
+from cryptography.fernet import InvalidToken
+from django.contrib.auth.hashers import check_password, make_password
+from django.db import transaction
+from django.utils.timezone import now
+
+from .http import rate_limit
+from .publication import emit
+from .support import (
+    Rejected, arabic_key, config, digest, digits, execute, insert, like_pattern, one, query, recovery_held, require, seal, unseal,
+)
+
+
+EVIDENCE = re.compile(r"[A-Za-z0-9_.:/-]{1,150}")
+TOKEN = re.compile(r"[a-f0-9]{64}")
+_DUMMY_HASH = "$2y$12$N/paED7FHrua2wjH7NDsTO79pIynjlEJXYySe1My02JjoXnt5AiC."
+
+
+class PhoneOwnershipVerifier(Protocol):
+    def start(self, phone: str, challenge: str) -> None: ...
+    def verify(self, phone: str, challenge: str, proof: str) -> str | None: ...
+
+
+class ApprovedPhoneVerifier:
+    def _request(self, path, phone, challenge, *, starting=False, **extra):
+        url, token = config("phone_verifier_url"), config("phone_verifier_token")
+        require(config("phone_verifier_approval") and url.startswith("https://") and token, 503)
+        try:
+            result = httpx.post(url.rstrip("/") + path, headers={"Authorization": f"Bearer {token}"},
+                                json={"phone": phone, "challenge": challenge, **extra}, timeout=8)
+            require(not result.is_server_error and not result.is_redirect, 503)
+            if starting:
+                require(result.is_success, 503, "PHONE_CHALLENGE_UNAVAILABLE")
+                return {}
+            data = result.json() if result.is_success and result.content else {}
+            require(isinstance(data, dict), 503)
+            return data
+        except (httpx.HTTPError, ValueError):
+            require(False, 503)
+
+    def start(self, phone, challenge):
+        self._request("/v1/challenges", phone, challenge, starting=True)
+
+    def verify(self, phone, challenge, proof):
+        data = self._request("/v1/challenges/verify", phone, challenge, proof=proof)
+        reference = data.get("evidence_ref")
+        if data.get("verified") is True and isinstance(reference, str) and EVIDENCE.fullmatch(reference):
+            return reference
+        return None
+
+
+def phone_number(value):
+    value = digits(value.strip())
+    require(re.fullmatch(r"09[0-9]{8}", value), 422, "INVALID_SYRIAN_PHONE")
+    return value
+
+
+def audit(action, actor, subject, evidence=None):
+    insert("security_audit", {"action": action, "actor_id": actor,
+                             "subject_ref": str(subject), "evidence_ref": evidence})
+
+
+def challenge(kind, account=None, phone=None, *, telegram_id=None):
+    token = secrets.token_hex(32)
+    insert("identity_challenges", {"digest": digest(token), "kind": kind, "account_id": account,
+        "phone": phone, "expires_at": now() + timedelta(minutes=10), "telegram_id": telegram_id,
+        "encrypted_nonce": seal(token.encode()) if telegram_id is not None else None})
+    return token
+
+
+def _consume(kind, token, phone=None):
+    hashed = digest(token)
+    row = one("SELECT * FROM faheem_mvp.identity_challenges WHERE digest=%s AND kind=%s FOR UPDATE", (hashed, kind))
+    require(row and (phone is None or phone == row["phone"])
+            and row["consumed_at"] is None and row["expires_at"] > now(), 422)
+    execute("""
+        UPDATE faheem_mvp.identity_challenges SET consumed_at=now(),encrypted_nonce=NULL,verified_evidence=NULL WHERE digest=%s
+    """, (hashed,))
+    return row
+
+
+def _new_session(account):
+    token = secrets.token_hex(32)
+    insert("student_sessions", {"digest": digest(token), "account_id": account,
+                                "expires_at": now() + timedelta(hours=config("session_hours"))})
+    return token
+
+
+def _password(password):
+    require(12 <= len(password.encode()) <= 72 and "\x00" not in password, 422)
+    return make_password(password)
+
+
+def _valid_password(password, encoded):
+    if len(password.encode()) > 72 or "\x00" in password:
+        return False
+    if encoded.startswith(("$2y$", "$2b$", "$2a$")):
+        try:
+            return bcrypt.checkpw(password.encode(), encoded.encode())
+        except ValueError:
+            return False
+    return check_password(password, encoded)
+
+
+def begin_registration(phone, verifier=None):
+    phone = phone_number(phone)
+    rate_limit(f"phone-ownership:{phone}", 3)
+    verifier = verifier or ApprovedPhoneVerifier()
+    with transaction.atomic():
+        token = challenge("phone", phone=phone)
+        verifier.start(phone, token)
+    return token
+
+
+def _registration_password(name, password):
+    words = re.split("[ -]", name)
+    require(len(name) <= 150 and 2 <= len(words) <= 10 and all(word and all(
+        unicodedata.category(char)[0] in {"L", "M"} for char in word
+    ) for word in words), 422)
+    return _password(password)
+
+
+def _create_verified_account(phone, name, password_hash, evidence, *, telegram_id=None):
+    account = insert("student_accounts", {"phone": phone, "display_name": name,
+        "password_hash": password_hash, "phone_evidence_ref": evidence}, returning="id", ignore=True)
+    require(account, 422)
+    if telegram_id is not None:
+        require(insert("telegram_bindings", {"account_id": account, "telegram_id": telegram_id}, ignore=True), 409)
+        audit("telegram_bound", account, account)
+    audit("student_registered", account, account)
+    emit("AdministrativeNotificationRequired", f"registration:{account}", {"code": "STUDENT_REGISTERED"},
+         now() + timedelta(minutes=config("alert_window_minutes")))
+    return _new_session(account)
+
+
+def register(phone, name, password, token, proof, verifier=None):
+    phone = phone_number(phone)
+    require(TOKEN.fullmatch(token) and one("""
+        SELECT 1 FROM faheem_mvp.identity_challenges WHERE digest=%s AND kind='phone'
+        AND telegram_id IS NULL AND phone=%s AND consumed_at IS NULL AND expires_at>now()
+    """, (digest(token), phone)), 422)
+    require(_reserve_phone_proof(digest(token)), 429, "PHONE_PROOF_LIMIT_EXCEEDED")
+    password_hash = _registration_password(name, password)
+    evidence = (verifier or ApprovedPhoneVerifier()).verify(phone, token, proof)
+    require(isinstance(evidence, str) and EVIDENCE.fullmatch(evidence), 422)
+    with transaction.atomic():
+        _consume("phone", token, phone)
+        return _create_verified_account(phone, name, password_hash, evidence)
+
+
+def _reserve_phone_proof(reference):
+    return execute("""
+        UPDATE faheem_mvp.identity_challenges SET proof_attempts=proof_attempts+1
+        WHERE digest=%s AND kind='phone' AND consumed_at IS NULL AND verified_evidence IS NULL
+          AND expires_at>now() AND proof_attempts<%s
+    """, (reference, config("phone_proof_attempts")))
+
+
+def begin_telegram_registration(telegram_id, phone, verifier=None):
+    require(config("phone_verifier_approval"), 503)
+    phone = phone_number(phone)
+    rate_limit(f"phone-ownership:{phone}", 3)
+    with transaction.atomic():
+        execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"telegram-onboarding:{telegram_id}",))
+        require(not telegram_account(telegram_id), 409)
+        execute("""
+            UPDATE faheem_mvp.identity_challenges SET consumed_at=now(),encrypted_nonce=NULL,verified_evidence=NULL
+            WHERE telegram_id=%s AND consumed_at IS NULL
+        """, (telegram_id,))
+        token = challenge("phone", phone=phone, telegram_id=telegram_id)
+        (verifier or ApprovedPhoneVerifier()).start(phone, token)
+
+
+@transaction.atomic
+def verify_telegram_registration(telegram_id, proof, verifier=None):
+    require(config("phone_verifier_approval"), 503)
+    require(1 <= len(proof) <= 150 and proof.isprintable(), 422)
+    row = one("""
+        SELECT digest,phone,encrypted_nonce FROM faheem_mvp.identity_challenges
+        WHERE telegram_id=%s AND kind='phone' AND consumed_at IS NULL
+          AND expires_at>now() AND verified_evidence IS NULL FOR UPDATE
+    """, (telegram_id,))
+    require(row and row["encrypted_nonce"], 422)
+    require(_reserve_phone_proof(row["digest"]), 429, "PHONE_PROOF_LIMIT_EXCEEDED")
+    try:
+        token = unseal(row["encrypted_nonce"]).decode()
+    except InvalidToken:
+        require(False, 422)
+    try:
+        evidence = (verifier or ApprovedPhoneVerifier()).verify(row["phone"], token, proof)
+    except Rejected as error:
+        if error.status != 503:
+            raise
+        return None
+    if not isinstance(evidence, str) or not EVIDENCE.fullmatch(evidence):
+        return None
+    completion = secrets.token_hex(32)
+    execute("""
+        UPDATE faheem_mvp.identity_challenges SET digest=%s,verified_evidence=%s,encrypted_nonce=NULL WHERE digest=%s
+    """, (digest(completion), evidence, row["digest"]))
+    return completion
+
+
+@transaction.atomic
+def finish_telegram_registration(token, name, password):
+    require(config("phone_verifier_approval"), 503)
+    require(TOKEN.fullmatch(token) and one("""
+        SELECT 1 FROM faheem_mvp.identity_challenges
+        WHERE digest=%s AND kind='phone' AND telegram_id IS NOT NULL AND verified_evidence IS NOT NULL
+          AND expires_at>now() AND consumed_at IS NULL
+    """, (digest(token),)), 422)
+    password_hash = _registration_password(name, password)
+    row = _consume("phone", token)
+    return _create_verified_account(row["phone"], name, password_hash, row["verified_evidence"], telegram_id=row["telegram_id"])
+
+
+def login(phone, password):
+    phone = phone_number(phone)
+    rate_limit(f"phone-login:{phone}", config("login_phone_limit"))
+    account = one("SELECT id, password_hash FROM faheem_mvp.student_accounts WHERE phone=%s", (phone,))
+    valid = _valid_password(password, account["password_hash"] if account else _DUMMY_HASH)
+    require(valid and account, 401, "INVALID_CREDENTIALS")
+    with transaction.atomic():
+        locked = one("SELECT password_hash FROM faheem_mvp.student_accounts WHERE id=%s FOR UPDATE", (account["id"],))
+        require(locked and hmac.compare_digest(locked["password_hash"], account["password_hash"]), 401)
+        if locked["password_hash"].startswith(("$2y$", "$2b$", "$2a$")):
+            execute("UPDATE faheem_mvp.student_accounts SET password_hash=%s WHERE id=%s", (make_password(password), account["id"]))
+        return _new_session(account["id"])
+
+
+_SESSION_REFRESH_SQL = """
+    UPDATE faheem_mvp.student_sessions SET last_used_at=now()
+    WHERE digest=%s AND expires_at>now() AND last_used_at>%s RETURNING account_id
+"""
+
+
+def _session_refresh_params(token):
+    require(isinstance(token, str) and TOKEN.fullmatch(token), 401)
+    return digest(token), now() - timedelta(minutes=config("session_idle_minutes"))
+
+
+def authenticate(token):
+    session = one(_SESSION_REFRESH_SQL, _session_refresh_params(token))
+    require(session, 401)
+    return session["account_id"]
+
+
+def student_query(statement, params=(), *, account=None, session_token=None):
+    """Run a student read with a trusted account or an atomically refreshed bearer session."""
+    if session_token is None:
+        return query(f"""
+            WITH request_account AS (SELECT %s::bigint AS account_id)
+            SELECT result.* FROM ({statement}) AS result
+        """, (account, *params))
+    # A valid session can have no linked record or matching rows.
+    rows = query(f"""
+        WITH request_account AS ({_SESSION_REFRESH_SQL})
+        SELECT data.* FROM request_account
+        LEFT JOIN LATERAL (SELECT TRUE AS has_data, result.* FROM ({statement}) AS result) data ON TRUE
+    """, (*_session_refresh_params(session_token), *params))
+    require(rows, 401)
+    return [row for row in rows if row.pop("has_data")]
+
+
+def logout(token):
+    if token:
+        execute("DELETE FROM faheem_mvp.student_sessions WHERE digest=%s", (digest(token),))
+
+
+def profile(account, *, session_token=None):
+    rows = student_query("""
+        SELECT id,display_name,phone,created_at FROM faheem_mvp.student_accounts
+        WHERE id=(SELECT account_id FROM request_account)
+    """, account=account, session_token=session_token)
+    return rows[0] if rows else None
+
+
+@transaction.atomic
+def bind(telegram_id, token):
+    require(TOKEN.fullmatch(token), 422)
+    pending = one("SELECT account_id FROM faheem_mvp.identity_challenges WHERE digest=%s AND kind='bind'", (digest(token),))
+    require(pending, 422)
+    one("SELECT id FROM faheem_mvp.student_accounts WHERE id=%s FOR UPDATE", (pending["account_id"],))
+    row = _consume("bind", token)
+    account = row["account_id"]
+    require(insert("telegram_bindings", {"account_id": account, "telegram_id": telegram_id}, ignore=True), 409)
+    audit("telegram_bound", account, account)
+
+
+def telegram_account(telegram_id):
+    result = one("SELECT account_id FROM faheem_mvp.telegram_bindings WHERE telegram_id=%s", (telegram_id,))
+    return result["account_id"] if result else None
+
+
+def bound_telegram(account):
+    return one("SELECT telegram_id FROM faheem_mvp.telegram_bindings WHERE account_id=%s", (account,))
+
+
+@transaction.atomic
+def unbind_telegram(account, password):
+    student = one("SELECT password_hash FROM faheem_mvp.student_accounts WHERE id=%s FOR UPDATE", (account,))
+    require(student and _valid_password(password, student["password_hash"]), 401)
+    execute("DELETE FROM faheem_mvp.telegram_bindings WHERE account_id=%s", (account,))
+    execute("""
+        UPDATE faheem_mvp.identity_challenges SET consumed_at=now()
+        WHERE account_id=%s AND kind IN ('bind','reset') AND consumed_at IS NULL
+    """, (account,))
+    audit("telegram_binding_revoked", account, account)
+
+
+def queue_recovery(phone, *, requested_telegram_id=None):
+    phone = phone_number(phone)
+    rate_limit(f"password-recovery:{phone}", 3)
+    insert("password_reset_requests", {"id": uuid4(), "encrypted_phone": seal(phone.encode()),
+                                       "requested_telegram_id": requested_telegram_id})
+
+
+def queue_telegram_recovery(telegram_id):
+    row = one("""
+        SELECT a.phone FROM faheem_mvp.student_accounts a JOIN faheem_mvp.telegram_bindings t ON t.account_id=a.id
+        WHERE t.telegram_id=%s
+    """, (telegram_id,))
+    if row:
+        queue_recovery(row["phone"], requested_telegram_id=telegram_id)
+
+
+def _prepare_reset_delivery(request):
+    if not request["encrypted_phone"] or request["requested_at"] < now() - timedelta(minutes=10):
+        return None
+    try:
+        phone = unseal(request["encrypted_phone"]).decode()
+    except (InvalidToken, ValueError):
+        return None
+    account = one("SELECT id,created_at FROM faheem_mvp.student_accounts WHERE phone=%s FOR UPDATE", (phone,))
+    if not account or account["created_at"] > request["requested_at"]:
+        return None
+    account_id = account["id"]
+    if one("""
+        SELECT 1 FROM faheem_mvp.security_audit WHERE actor_id=%s AND subject_ref=%s
+        AND action IN ('password_reset','password_changed') AND created_at>=%s LIMIT 1
+    """, (account_id, str(account_id), request["requested_at"])):
+        return None
+    binding = bound_telegram(account_id)
+    if not binding or request["requested_telegram_id"] not in (None, binding["telegram_id"]):
+        return None
+    cutoff = now() - timedelta(seconds=config("reset_cooldown_seconds"))
+    if one("""
+        SELECT 1 FROM faheem_mvp.password_reset_deliveries
+        WHERE account_id=%s AND (state='sending' OR created_at>%s)
+    """, (account_id, cutoff)):
+        return None
+    if request["requested_telegram_id"] is None and one("""
+        SELECT 1 FROM faheem_mvp.password_reset_deliveries d
+        JOIN faheem_mvp.identity_challenges c ON c.digest=d.challenge_digest
+        WHERE d.account_id=%s AND d.telegram_id=%s AND d.state IN ('sent','unknown')
+          AND c.consumed_at IS NULL AND c.expires_at>now()
+    """, (account_id, binding["telegram_id"])):
+        return None
+    # Cover codes issued shortly before upgrading to the delivery ledger.
+    if one("""
+        SELECT 1 FROM faheem_mvp.identity_challenges WHERE account_id=%s AND kind='reset' AND consumed_at IS NULL
+        AND expires_at>%s AND NOT EXISTS (SELECT 1 FROM faheem_mvp.password_reset_deliveries WHERE account_id=%s)
+    """, (account_id, cutoff + timedelta(minutes=10), account_id)):
+        return None
+    execute("""
+        UPDATE faheem_mvp.identity_challenges SET consumed_at=now()
+        WHERE account_id=%s AND kind='reset' AND consumed_at IS NULL
+    """, (account_id,))
+    code = challenge("reset", account_id)
+    delivery = {"request_id": request["id"], "account_id": account_id, "telegram_id": binding["telegram_id"],
+                "challenge_digest": digest(code), "state": "sending"}
+    insert("password_reset_deliveries", delivery)
+    return delivery, code
+
+
+def _reset_delivery_is_current(delivery):
+    return not recovery_held() and one("""
+        SELECT 1 FROM faheem_mvp.password_reset_deliveries d
+        JOIN faheem_mvp.telegram_bindings b ON b.account_id=d.account_id AND b.telegram_id=d.telegram_id
+        JOIN faheem_mvp.identity_challenges c ON c.digest=d.challenge_digest
+        WHERE d.request_id=%s AND d.state='sending' AND c.consumed_at IS NULL AND c.expires_at>now()
+    """, (delivery["request_id"],))
+
+
+@transaction.atomic
+def _settle_reset_delivery(delivery, state):
+    changed = execute("""
+        UPDATE faheem_mvp.password_reset_deliveries SET state=%s,updated_at=now()
+        WHERE request_id=%s AND state='sending'
+    """, (state, delivery["request_id"]))
+    if changed and state == "failed":
+        execute("UPDATE faheem_mvp.identity_challenges SET consumed_at=now() WHERE digest=%s AND consumed_at IS NULL",
+                (delivery["challenge_digest"],))
+
+
+def dispatch_recovery(send):
+    if recovery_held():
+        return
+    execute("""
+        UPDATE faheem_mvp.password_reset_deliveries SET state='unknown',updated_at=now()
+        WHERE state='sending' AND updated_at<now()-interval '2 minutes'
+    """)
+    for _ in range(20):
+        if recovery_held():
+            return
+        with transaction.atomic():
+            request = one("""
+                SELECT * FROM faheem_mvp.password_reset_requests WHERE settled_at IS NULL
+                ORDER BY requested_at,id LIMIT 1 FOR UPDATE SKIP LOCKED
+            """)
+            if not request:
+                return
+            execute("UPDATE faheem_mvp.password_reset_requests SET encrypted_phone=NULL, settled_at=now() WHERE id=%s",
+                    (request["id"],))
+            prepared = _prepare_reset_delivery(request)
+        if not prepared:
+            continue
+        delivery, code = prepared
+        state = "failed"
+        if _reset_delivery_is_current(delivery):
+            try:
+                outcome = send(delivery["telegram_id"], f"رمز استعادة حساب فهيم · {code}")
+            except Exception:
+                outcome = "unknown"
+            state = outcome if outcome in ("sent", "failed") else "unknown"
+        _settle_reset_delivery(delivery, state)
+
+
+def telegram_recovery_status(telegram_id):
+    return one("""
+        SELECT d.state,COALESCE(c.consumed_at IS NULL AND c.expires_at>now(),false) AS usable
+        FROM faheem_mvp.telegram_bindings b
+        JOIN faheem_mvp.password_reset_deliveries d ON d.account_id=b.account_id AND d.telegram_id=b.telegram_id
+        LEFT JOIN faheem_mvp.identity_challenges c ON c.digest=d.challenge_digest
+        WHERE b.telegram_id=%s ORDER BY d.created_at DESC,d.request_id DESC LIMIT 1
+    """, (telegram_id,))
+
+
+def _change_password(account, password_hash, action):
+    execute("UPDATE faheem_mvp.student_accounts SET password_hash=%s WHERE id=%s", (password_hash, account))
+    execute("DELETE FROM faheem_mvp.student_sessions WHERE account_id=%s", (account,))
+    execute("UPDATE faheem_mvp.identity_challenges SET consumed_at=now() WHERE account_id=%s AND consumed_at IS NULL", (account,))
+    audit(action, account, account)
+
+
+@transaction.atomic
+def reset_password(token, password):
+    require(TOKEN.fullmatch(token), 422)
+    pending = one("SELECT account_id FROM faheem_mvp.identity_challenges WHERE digest=%s AND kind='reset'", (digest(token),))
+    require(pending, 422)
+    one("SELECT id FROM faheem_mvp.student_accounts WHERE id=%s FOR UPDATE", (pending["account_id"],))
+    password_hash = _password(password)
+    row = _consume("reset", token)
+    _change_password(row["account_id"], password_hash, "password_reset")
+
+
+@transaction.atomic
+def change_password(account, current, password):
+    password_hash = _password(password)
+    row = one("SELECT password_hash FROM faheem_mvp.student_accounts WHERE id=%s FOR UPDATE", (account,))
+    require(row and _valid_password(current, row["password_hash"]), 401)
+    _change_password(account, password_hash, "password_changed")
+
+
+def _official_record(record, lock=False):
+    suffix = " FOR UPDATE" if lock else ""
+    return one("SELECT id FROM faheem_mvp.academic_records WHERE id=%s AND provenance='faculty' AND replaced_by IS NULL" + suffix, (record,))
+
+
+@transaction.atomic
+def invite_claim(actor, account, record, evidence):
+    require(config("academic_claims"), 503)
+    require(one("SELECT id FROM faheem_mvp.student_accounts WHERE id=%s", (account,)) and _official_record(record), 422)
+    token = secrets.token_hex(32)
+    insert("record_claim_invitations", {"digest": digest(token), "account_id": account, "record_id": record,
+        "evidence_ref": evidence, "issued_by": actor, "expires_at": now() + timedelta(minutes=30)})
+    audit("claim_invitation_issued", actor, account, evidence)
+    return token
+
+
+@transaction.atomic
+def request_claim(account, code):
+    require(config("academic_claims"), 503)
+    one("SELECT id FROM faheem_mvp.student_accounts WHERE id=%s FOR UPDATE", (account,))
+    hashed = digest(code)
+    invitation = one("""
+        SELECT record_id FROM faheem_mvp.record_claim_invitations WHERE digest=%s AND account_id=%s
+        AND expires_at>now() AND consumed_at IS NULL FOR UPDATE
+    """, (hashed, account))
+    require(invitation and _official_record(invitation["record_id"]), 422)
+    claim = _pending_claim(account, invitation["record_id"])
+    execute("UPDATE faheem_mvp.record_claim_invitations SET consumed_at=now() WHERE digest=%s", (hashed,))
+    return claim
+
+
+def _pending_claim(account, record):
+    claim = insert("record_claims", {"id": uuid4(), "account_id": account, "record_id": record},
+                   ignore=True, returning="id")
+    require(claim, 409, "CLAIM_ALREADY_PENDING")
+    return claim
+
+
+def _candidate_search_allowed(account):
+    require(config("academic_claims") and config("claim_candidate_approval"), 503)
+    require(not one("""
+        SELECT 1 FROM faheem_mvp.academic_account_links l JOIN faheem_mvp.academic_records r ON r.id=l.academic_record_id
+        WHERE l.account_id=%s AND l.ended_at IS NULL AND r.provenance='faculty'
+    """, (account,)), 409)
+
+
+def claim_candidates(account, year, university_id=None):
+    _candidate_search_allowed(account)
+    rate_limit(f"claim-candidates:{account}", 5)
+    name = arabic_key(profile(account)["display_name"])
+    words = name.split()
+    require(len(words) >= 2, 422)
+    prefix = like_pattern(" ".join(words[:3])) + " %" if len(words) >= 3 else ""
+    rows = query("""
+        SELECT r.id,r.official_name,y.label AS academic_year,d.name AS department
+        FROM faheem_mvp.academic_records r JOIN faheem_mvp.yearly_exam_identities i ON i.academic_record_id=r.id
+        JOIN faheem_mvp.academic_years y ON y.id=i.academic_year_id
+        LEFT JOIN faheem_mvp.departments d ON d.code=r.department_code
+        WHERE r.provenance='faculty' AND r.replaced_by IS NULL AND y.start_year=%s
+          AND (r.normalized_name=%s OR (%s::text IS NULL AND r.normalized_name LIKE %s))
+          AND (%s::text IS NULL OR r.university_id=%s)
+        ORDER BY (r.normalized_name=%s) DESC,r.normalized_name,r.id LIMIT 5
+    """, (year, name, university_id, prefix, university_id, university_id, name))
+    expires = now() + timedelta(minutes=10)
+    results = []
+    with transaction.atomic():
+        for row in rows:
+            token = secrets.token_hex(32)
+            insert("claim_candidates", {"digest": digest(token), "account_id": account, "record_id": row.pop("id"),
+                                       "expires_at": expires})
+            results.append({**row, "candidate": token})
+        audit("academic_candidates_previewed", account, year, "exact-id" if university_id else "name")
+    return results
+
+
+@transaction.atomic
+def select_candidate(account, token):
+    require(TOKEN.fullmatch(token), 422)
+    one("SELECT id FROM faheem_mvp.student_accounts WHERE id=%s FOR UPDATE", (account,))
+    _candidate_search_allowed(account)
+    hashed = digest(token)
+    row = one("""
+        SELECT record_id FROM faheem_mvp.claim_candidates WHERE digest=%s AND account_id=%s
+        AND expires_at>now() AND consumed_at IS NULL FOR UPDATE
+    """, (hashed, account))
+    require(row and _official_record(row["record_id"]), 422)
+    claim = _pending_claim(account, row["record_id"])
+    execute("UPDATE faheem_mvp.claim_candidates SET consumed_at=now() WHERE digest=%s", (hashed,))
+    audit("academic_candidate_claim_requested", account, claim)
+    return claim
+
+
+@transaction.atomic
+def provisional_record(account, name):
+    require(config("academic_claims"), 503)
+    require(2 <= len(name.split()) <= 10 and 3 <= len(name) <= 150
+            and all(char.isspace() or unicodedata.category(char)[0] in "LM" for char in name), 422)
+    one("SELECT id FROM faheem_mvp.student_accounts WHERE id=%s FOR UPDATE", (account,))
+    require(not one("SELECT 1 FROM faheem_mvp.academic_account_links WHERE account_id=%s AND ended_at IS NULL", (account,)), 409)
+    record = insert("academic_records", {"official_name": name, "normalized_name": arabic_key(name),
+                                         "provenance": "user_submitted"}, returning="id")
+    insert("academic_account_links", {"account_id": account, "academic_record_id": record, "evidence_ref": "self-declaration"})
+    return record
+
+
+@transaction.atomic
+def approve_claim(claim_id, actor, evidence):
+    require(config("academic_claims"), 503)
+    claim = one("SELECT * FROM faheem_mvp.record_claims WHERE id=%s AND state='pending' FOR UPDATE", (claim_id,))
+    require(claim and _official_record(claim["record_id"], lock=True), 409)
+    account, record = claim["account_id"], claim["record_id"]
+    one("SELECT id FROM faheem_mvp.student_accounts WHERE id=%s FOR UPDATE", (account,))
+    prior = one("SELECT id, academic_record_id FROM faheem_mvp.academic_account_links WHERE account_id=%s AND ended_at IS NULL",
+                (account,))
+    if prior and prior["academic_record_id"] != record:
+        execute("UPDATE faheem_mvp.academic_records SET replaced_by=%s WHERE id=%s AND provenance='user_submitted'",
+                (record, prior["academic_record_id"]))
+        execute("UPDATE faheem_mvp.academic_account_links SET ended_at=now() WHERE id=%s", (prior["id"],))
+    if not prior or prior["academic_record_id"] != record:
+        insert("academic_account_links", {"account_id": account, "academic_record_id": record, "evidence_ref": evidence})
+    execute("UPDATE faheem_mvp.record_claims SET state='approved' WHERE id=%s", (claim_id,))
+    audit("academic_claim_approved", actor, claim_id, evidence)

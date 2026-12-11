@@ -1,0 +1,32 @@
+{% extends "mvp/layout.html" %}
+
+{% block title %}استعادة كلمة المرور · فهيم{% endblock %}
+
+{% block content %}
+<header class="page-heading"><h1>استعادة كلمة المرور</h1></header>
+<div class="columns">
+    <section class="sheet">
+        <h2>طلب رمز الاستعادة</h2>
+        <form method="post" action="{% url 'student_recovery' %}">
+            {% csrf_token %}
+            <label for="phone">رقم الهاتف السوري</label>
+            <input id="phone" name="phone" type="tel" autocomplete="username" dir="ltr" maxlength="15" required>
+            <button type="submit">طلب الرمز</button>
+        </form>
+        {% if requested %}
+            <p role="status">إذا كان الحساب مرتبطاً بتيليغرام، سيصلك رمز الاستعادة في المحادثة الخاصة.</p>
+        {% endif %}
+    </section>
+    <section class="sheet">
+        <h2>تعيين كلمة مرور جديدة</h2>
+        <form method="post" action="{% url 'student_reset' %}">
+            {% csrf_token %}
+            <label for="token">رمز الاستعادة</label>
+            <input id="token" name="token" dir="ltr" autocomplete="one-time-code" minlength="64" maxlength="64" required>
+            <label for="password">كلمة المرور الجديدة</label>
+            <input id="password" name="password" type="password" autocomplete="new-password" minlength="12" required>
+            <button type="submit">حفظ كلمة المرور</button>
+        </form>
+    </section>
+</div>
+{% endblock %}
