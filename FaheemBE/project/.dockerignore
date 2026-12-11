@@ -1,0 +1,12 @@
+.env
+.env.*
+*.sqlite3
+**/__pycache__
+*.pyc
+*.pem
+*.key
+credentials*.json
+media/
+staticfiles/
+var/
+.venv/

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Faheem backup every day
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+Unit=faheem-backup.service
+
+[Install]
+WantedBy=timers.target
