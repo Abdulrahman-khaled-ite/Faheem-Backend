@@ -1,5 +1,7 @@
 # الدليل العملي الشامل لتنصيب وتشغيل باك إند "فهيم" (Django Setup Guide)
 
+> For the active Django MVP, follow the [project README](README.md) and [deployment guide](deploy/README.md). The commands and routes below describe the earlier isolated development environment. Install its optional dependencies with `python -m pip install -r FaheemBE/project/requirements-legacy.txt`.
+
 **مشروع:** فهيم (Faheem) — كلية الهندسة المعلوماتية، جامعة دمشق  
 **الإصدار:** v2.0  
 **المتطلبات الأساسية:** Python 3.11 إلى 3.13 | Git | Windows أو Linux أو macOS  

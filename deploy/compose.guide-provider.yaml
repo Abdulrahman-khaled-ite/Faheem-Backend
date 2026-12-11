@@ -1,0 +1,11 @@
+services:
+  guides:
+    environment:
+      FAHEEM_GUIDE_MODEL_VERSION: ${FAHEEM_GUIDE_MODEL_VERSION:?set the approved guide model version}
+      FAHEEM_GUIDE_MODEL_APPROVAL: ${FAHEEM_GUIDE_MODEL_APPROVAL:?set the guide approval evidence reference}
+      FAHEEM_GUIDE_PROVIDER_URL: ${FAHEEM_GUIDE_PROVIDER_URL:?set the approved HTTPS inference gateway}
+      FAHEEM_GUIDE_PROVIDER_TOKEN: ${FAHEEM_GUIDE_PROVIDER_TOKEN:?set the guide gateway token}
+    networks: [services, guide-egress]
+
+networks:
+  guide-egress: {}

@@ -1,0 +1,26 @@
+x-secure-runtime: &secure-runtime
+  DEBUG: "false"
+  SESSION_SECURE_COOKIE: "true"
+
+services:
+  migrate:
+    environment: *secure-runtime
+  web:
+    environment: *secure-runtime
+  scheduler:
+    environment: *secure-runtime
+  marks-worker:
+    environment: *secure-runtime
+  guides-worker:
+    environment: *secure-runtime
+  nginx:
+    ports: !override
+      - "${FAHEEM_HTTPS_BIND:-127.0.0.1}:${FAHEEM_HTTPS_PORT:-443}:8443"
+    volumes:
+      - ./nginx.https.conf:/etc/nginx/conf.d/default.conf:ro
+      - type: bind
+        source: ${FAHEEM_TLS_DIR:?set FAHEEM_TLS_DIR to the approved certificate directory}
+        target: /run/faheem-tls
+        read_only: true
+        bind:
+          create_host_path: false

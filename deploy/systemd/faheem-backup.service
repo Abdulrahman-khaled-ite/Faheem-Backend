@@ -1,0 +1,13 @@
+[Unit]
+Description=Encrypt and transfer Faheem backups
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=faheem-backup
+EnvironmentFile=/etc/faheem/backup.env
+ExecStart=/bin/bash /opt/faheem/deploy/backup.sh
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
