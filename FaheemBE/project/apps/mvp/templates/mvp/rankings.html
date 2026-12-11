@@ -1,0 +1,92 @@
+{% extends "mvp/layout.html" %}
+{% block title %}لوائح الشرف · فهيم{% endblock %}
+{% block content %}
+<header class="page-heading"><h1>لوائح الشرف</h1></header>
+<section class="sheet" aria-label="اختيار لوحة الشرف">
+    <nav class="library-branches" aria-label="أنواع الترتيب">
+        <a href="{% url 'student_rankings' %}" {% if scope == 'overall' %}aria-current="page"{% endif %}>الترتيب العام</a>
+        <a href="?scope=study_year" {% if scope == 'study_year' %}aria-current="page"{% endif %}>السنة الدراسية</a>
+        <a href="?scope=department" {% if scope == 'department' %}aria-current="page"{% endif %}>القسم</a>
+        <a href="?scope=course" {% if scope == 'course' %}aria-current="page"{% endif %}>المقرر والدورة</a>
+    </nav>
+    {% if scope != 'overall' %}
+        <form method="get" action="{% url 'student_rankings' %}" class="ranking-filters">
+            <input type="hidden" name="scope" value="{{ scope }}">
+            {% if scope == 'course' %}
+                <div>
+                    <label for="ranking-publication">المقرر والعام والدورة</label>
+                    <select name="publication_scope" id="ranking-publication" dir="auto" required>
+                        <option value="">اختر نتيجة منشورة</option>
+                        {% for choice in choices.publications %}
+                            <option value="{{ choice.id }}" {% if choice.id == selected.publication_scope %}selected{% endif %}>{{ choice.course }} · {{ choice.academic_year }} · {{ choice.session }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+            {% else %}
+                <div>
+                    <label for="ranking-study-year">السنة الدراسية</label>
+                    <select name="study_year" id="ranking-study-year" required>
+                        <option value="">اختر السنة الدراسية</option>
+                        {% for choice in choices.study_years %}
+                            <option value="{{ choice }}" {% if choice == selected.study_year %}selected{% endif %}>السنة {{ choice }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label for="ranking-academic-year">العام الأكاديمي</label>
+                    <select name="academic_year" id="ranking-academic-year">
+                        <option value="">أحدث عام مؤكد</option>
+                        {% for choice in choices.academic_years %}
+                            <option value="{{ choice.start_year }}" {% if choice.start_year == selected.academic_year %}selected{% endif %}>{{ choice.label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                {% if scope == 'department' %}
+                    <div>
+                        <label for="ranking-department">القسم</label>
+                        <select name="department" id="ranking-department" required>
+                            <option value="">اختر القسم</option>
+                            {% for choice in choices.departments %}
+                                <option value="{{ choice.code }}" {% if choice.code == selected.department %}selected{% endif %}>{{ choice.name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                {% endif %}
+            {% endif %}
+            <button type="submit">عرض الترتيب</button>
+        </form>
+    {% endif %}
+</section>
+{% if board %}
+<section class="sheet" aria-labelledby="ranking-results">
+    <h2 id="ranking-results">{% if scope == 'course' %}ترتيب المقرر والدورة{% elif scope == 'department' %}ترتيب القسم{% elif scope == 'study_year' %}ترتيب السنة الدراسية{% else %}الترتيب العام{% endif %}</h2>
+    {% if board.context.academic_start_year or board.context.study_year or board.context.course %}
+        <p class="ranking-context">
+            {% if board.context.course %}<span><bdi>{{ board.context.course }}</bdi></span>{% endif %}
+            {% if board.context.study_year %}<span>السنة الدراسية {{ board.context.study_year }}</span>{% endif %}
+            {% if board.context.academic_start_year %}<span>العام الأكاديمي <bdi>{{ board.context.academic_year|default:board.context.academic_start_year }}</bdi></span>{% endif %}
+            {% if board.context.department %}<span><bdi>{{ board.context.department }}</bdi></span>{% endif %}
+            {% if board.context.session %}<span>الدورة <bdi>{{ board.context.session }}</bdi></span>{% endif %}
+        </p>
+    {% endif %}
+    {% if board.as_of %}<small>آخر تحديث · <time datetime="{{ board.as_of|date:'c' }}"><bdi>{{ board.as_of|date:'Y-m-d H:i' }}</bdi></time></small>{% endif %}
+    {% if board.policy_versions %}<small>نسخة القواعد · <bdi>{{ board.policy_versions|join:"، " }}</bdi></small>{% endif %}
+    {% if board.context.publication_version %}<small>نسخة النشر · <bdi>{{ board.context.publication_version }}</bdi></small>{% endif %}
+    {% if board.state == 'updating' %}<p role="status">الترتيب قيد التحديث. تظهر النتائج الجاهزة حالياً فقط.</p>{% endif %}
+    {% if board.state == 'pending' %}<p role="status">النتائج الرسمية قيد الانتظار.</p>{% endif %}
+    {% if board.items %}
+        <p class="ranking-ties">الدرجات المتساوية تشترك في المرتبة.</p>
+        <table class="ranking-table" aria-labelledby="ranking-results">
+            <thead><tr><th scope="col">المرتبة</th><th scope="col">الرمز</th><th scope="col">{% if scope == 'course' %}العلامة{% else %}المعدل{% endif %}</th></tr></thead>
+            <tbody>
+                {% for row in board.items %}
+                    <tr><td><bdi>{{ row.position }}</bdi></td><td><bdi>{{ row.participant }}</bdi></td><td><strong><bdi>{{ row.score }}</bdi></strong></td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    {% elif board.state == 'empty' %}
+        <p>لا يتوفر ترتيب لهذا النطاق.</p>
+    {% endif %}
+</section>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,109 @@
+{% extends "mvp/layout.html" %}
+
+{% block title %}المكتبة · فهيم{% endblock %}
+
+{% block content %}
+<header class="page-heading"><p>كلية الهندسة المعلوماتية</p><h1>المكتبة</h1></header>
+<section class="sheet">
+    <p><a href="{% url 'student_software' %}">برامج المقررات</a></p>
+    {% if reported %}<p role="status">أُرسل البلاغ إلى المشرف.</p>{% endif %}
+    {% if navigation.study_years %}
+        <nav class="library-tree" aria-label="تصفّح المكتبة">
+            <h2>السنوات الدراسية</h2>
+            <div class="library-branches">
+                <a href="{{ all_years_url }}" {% if not filters.study_year %}aria-current="page"{% endif %}>كل السنوات</a>
+                {% for year in navigation.study_years %}
+                    <a href="{{ year.url }}" {% if year.id == filters.study_year %}aria-current="page"{% endif %}>السنة {{ year.id }}</a>
+                {% endfor %}
+            </div>
+            {% if filters.study_year and navigation.courses %}
+                <h3>مقررات السنة {{ filters.study_year }}</h3>
+                <div class="library-branches">
+                    {% for course in navigation.courses %}
+                        <a href="{{ course.url }}" {% if course.id == filters.course %}aria-current="page"{% endif %}>{{ course.name }}</a>
+                    {% endfor %}
+                </div>
+            {% endif %}
+            {% if filters.course and navigation.academic_years %}
+                <h3>الأعوام الأكاديمية للمقرر</h3>
+                <div class="library-branches">
+                    <a href="{{ all_calendar_url }}" {% if not filters.academic_year %}aria-current="page"{% endif %}>كل الأعوام</a>
+                    {% for year in navigation.academic_years %}
+                        <a href="{{ year.url }}" {% if year.id == filters.academic_year %}aria-current="page"{% endif %}><bdi>{{ year.label }}</bdi></a>
+                    {% endfor %}
+                </div>
+            {% endif %}
+        </nav>
+    {% endif %}
+    <form method="get" action="{% url 'student_library' %}" class="search">
+        <label for="q">البحث بعنوان المادة</label>
+        <input id="q" name="q" value="{{ search }}" maxlength="100">
+        <label for="study-year">السنة الدراسية</label>
+        <select id="study-year" name="study_year">
+            <option value="">كل السنوات الدراسية</option>
+            {% for year in study_years %}
+                <option value="{{ year }}" {% if year == filters.study_year %}selected{% endif %}>{{ year }}</option>
+            {% endfor %}
+        </select>
+        <label for="course">المقرر</label>
+        <select id="course" name="course_id">
+            <option value="">كل المقررات</option>
+            {% for course in navigation.courses %}
+                <option value="{{ course.id }}" {% if course.id == filters.course %}selected{% endif %}>{{ course.name }}</option>
+            {% endfor %}
+        </select>
+        <label for="calendar">العام الأكاديمي</label>
+        <select id="calendar" name="academic_year_id">
+            <option value="">كل الأعوام الأكاديمية</option>
+            {% for year in navigation.academic_years %}
+                <option value="{{ year.id }}" {% if year.id == filters.academic_year %}selected{% endif %}>{{ year.label }}</option>
+            {% endfor %}
+        </select>
+        <label for="department">القسم</label>
+        <select id="department" name="department"><option value="">كل الأقسام</option>
+            {% for department in navigation.departments %}<option value="{{ department.code }}" {% if department.code == filters.department %}selected{% endif %}>{{ department.name }}</option>{% endfor %}
+        </select>
+        <label for="semester">الفصل</label>
+        <select id="semester" name="semester"><option value="">كل الفصول</option>
+            <option value="1" {% if filters.semester == 1 %}selected{% endif %}>الأول</option>
+            <option value="2" {% if filters.semester == 2 %}selected{% endif %}>الثاني</option>
+        </select>
+        <label for="material-type">نوع المادة</label>
+        <select name="category" id="material-type">
+            <option value="">كل الأنواع</option>
+            {% for value, label in material_types.items %}<option value="{{ value }}" {% if filters.category == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select>
+        <label><input type="checkbox" name="archive" value="true" {% if filters.archive %}checked{% endif %}> إظهار النسخ المؤرشفة</label>
+        <button type="submit">بحث</button>
+    </form>
+    <ul class="resources">
+        {% for item in items %}
+            <li>
+                <a href="{% url 'student_download' item.id %}">{{ item.title }}</a>
+                <small>{{ item.course }} · {{ item.type_label }} · {{ item.attribution }} {% if item.academic_year %} · <bdi>{{ item.academic_year }}</bdi> {% endif %}</small>
+                {% if item.archived_at %}<small>نسخة مؤرشفة</small>{% endif %}
+                <a href="{% url 'student_download' item.id %}?preview=1">معاينة</a>
+                <a href="{% url 'student_zanqa' item.course_id %}">زنقة المقرر</a>
+                <details>
+                    <summary>الإبلاغ عن المادة</summary>
+                    <form method="post" action="{% url 'student_material_report' item.id %}">
+                        {% csrf_token %}
+                        <label for="reason-{{ item.id }}">سبب البلاغ</label>
+                        <select name="reason" id="reason-{{ item.id }}">
+                            <option value="incorrect">محتوى غير صحيح</option><option value="rights">حقوق النشر</option>
+                            <option value="privacy">الخصوصية</option><option value="other">أخرى</option>
+                        </select>
+                        <button type="submit">إرسال البلاغ</button>
+                    </form>
+                </details>
+            </li>
+        {% empty %}
+            <li>لا توجد ملفات مطابقة.</li>
+        {% endfor %}
+    </ul>
+    <nav aria-label="صفحات المكتبة">
+        {% if previous_url %} <a href="{{ previous_url }}">الصفحة السابقة</a> {% endif %}
+        {% if next_url %} <a href="{{ next_url }}">الصفحة التالية</a> {% endif %}
+    </nav>
+</section>
+{% endblock %}

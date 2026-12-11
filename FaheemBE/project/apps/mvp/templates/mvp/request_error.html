@@ -1,0 +1,29 @@
+{% extends "mvp/layout.html" %}
+
+{% block title %}تعذّر تنفيذ الطلب · فهيم{% endblock %}
+
+{% block content %}
+<header class="page-heading"><h1>تعذّر تنفيذ الطلب</h1></header>
+<section class="sheet">
+    {% if recovery_in_progress %}
+        <p>الخدمة قيد الاستعادة. حاول مرة أخرى لاحقاً.</p>
+    {% elif status == 503 and code == 'MANAGED_COPY_UNAVAILABLE' %}
+        <p>الملف غير متاح حالياً. أعد فتح الرابط بعد دقيقة.</p>
+    {% elif status == 401 %}
+        <p>سجّل الدخول للوصول إلى هذه الصفحة.</p>
+    {% elif status == 422 %}
+        <p>تحقّق من الحقول المطلوبة ثم أعد المحاولة.</p>
+    {% elif status == 429 %}
+        <p>محاولات كثيرة. انتظر قليلاً قبل إعادة المحاولة.</p>
+    {% elif status == 503 %}
+        <p>الخدمة غير متاحة حالياً. حاول مرة أخرى لاحقاً.</p>
+    {% else %}
+        <p>تعذّر فتح الصفحة أو إكمال الإجراء المطلوب.</p>
+    {% endif %}
+    {% if status == 503 and code == 'MANAGED_COPY_UNAVAILABLE' %}
+        <p><a href="{% url 'student_library' %}">العودة إلى المكتبة</a></p>
+    {% else %}
+        <p><a href="{% url 'student_home' %}">{% if status == 401 %}انتقل إلى تسجيل الدخول{% else %}العودة إلى السجل الدراسي{% endif %}</a></p>
+    {% endif %}
+</section>
+{% endblock %}

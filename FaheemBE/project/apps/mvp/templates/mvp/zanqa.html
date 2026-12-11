@@ -1,0 +1,59 @@
+{% extends "mvp/layout.html" %}
+
+{% block title %}زنقة المقرر · فهيم{% endblock %}
+
+{% block content %}
+<header class="page-heading"><p><bdi>{{ course_name }}</bdi></p><h1>زنقة المقرر</h1></header>
+<section class="sheet" id="resource-results" aria-labelledby="resource-title">
+    <h2 id="resource-title">المصادر والبرامج</h2>
+    <form method="get" action="{% url 'student_zanqa' course %}" class="resource-filter">
+        <div>
+            <label for="resource-query">عنوان المورد</label>
+            <input id="resource-query" name="q" value="{{ resource_filters.q|default:'' }}" maxlength="100" dir="auto">
+        </div>
+        <div>
+            <label for="resource-year">عام المادة الأكاديمي</label>
+            <select id="resource-year" name="academic_year_id">
+                <option value="">كل الأعوام</option>
+                {% for choice in academic_years %}
+                    <option value="{{ choice.id }}" {% if choice.id == resource_filters.academic_year_id %}selected{% endif %}>{{ choice.label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <button type="submit">عرض الموارد</button>
+    </form>
+    {% include "mvp/resource_list.html" %}
+</section>
+<section class="sheet" aria-labelledby="guide-title">
+    <h2 id="guide-title">دليل المراجعة</h2>
+    <form method="post" action="{% url 'student_request_guide' course %}">
+        {% csrf_token %}
+        <label for="topic">موضوع المراجعة</label>
+        <input id="topic" name="topic" minlength="3" maxlength="100" required>
+        {% if assessments %}
+            <label for="assessment">الدورة الامتحانية</label>
+            <select id="assessment" name="scope">
+                <option value="">مراجعة عامة</option>
+                {% for assessment in assessments %}
+                    <option value="{{ assessment.scope_id }}">{{ assessment.academic_year }} · {{ assessment.session }}</option>
+                {% endfor %}
+            </select>
+        {% endif %}
+        <label for="minutes">وقت المراجعة بالدقائق</label>
+        <input id="minutes" name="minutes" type="number" min="10" max="180" value="30">
+        <button type="submit">طلب دليل مراجعة</button>
+    </form>
+</section>
+{% if tips %}
+    <section class="sheet">
+        <h2>نصائح دراسية راجعها المشرفون</h2>
+        {% for tip in tips %}
+            <article>
+                <h3>{{ tip.title }}</h3>
+                <small>مساهمة طلابية · <bdi>{{ tip.academic_year }}</bdi></small>
+                <p>{{ tip.body|linebreaksbr }}</p>
+            </article>
+        {% endfor %}
+    </section>
+{% endif %}
+{% endblock %}

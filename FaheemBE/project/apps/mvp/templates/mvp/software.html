@@ -1,0 +1,24 @@
+{% extends "mvp/layout.html" %}
+{% block title %}برامج المقررات · فهيم{% endblock %}
+{% block content %}
+<header class="page-heading"><p><a href="{% url 'student_library' %}">المكتبة</a></p><h1>برامج المقررات</h1></header>
+<section class="sheet" id="resource-results" aria-label="دليل برامج المقررات">
+    <form method="get" action="{% url 'student_software' %}" class="resource-filter">
+        <div>
+            <label for="software-query">اسم البرنامج</label>
+            <input id="software-query" name="q" value="{{ resource_filters.q|default:'' }}" maxlength="100" dir="auto">
+        </div>
+        <div>
+            <label for="software-course">المقرر</label>
+            <select id="software-course" name="course_id">
+                <option value="">كل المقررات</option>
+                {% for choice in course_choices %}
+                    <option value="{{ choice.id }}" {% if choice.id == resource_filters.course_id %}selected{% endif %}>{{ choice.name }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <button type="submit">عرض البرامج</button>
+    </form>
+    {% include "mvp/resource_list.html" with directory=True %}
+</section>
+{% endblock %}

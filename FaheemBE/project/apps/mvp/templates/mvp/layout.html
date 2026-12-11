@@ -1,0 +1,27 @@
+{% load static %}
+<!doctype html>
+<html lang="ar-SY" dir="rtl">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}فهيم{% endblock %}</title>
+    <link rel="stylesheet" href="{% static 'student.css' %}">
+</head>
+<body>
+    <a class="skip" href="#main">انتقل إلى المحتوى</a>
+    <header class="top">
+        <div class="frame top-inner">
+            <a class="wordmark" href="{% url 'student_home' %}">فهيم<span></span></a>
+            <nav aria-label="التنقّل">
+                <a href="{% url 'student_home' %}">السجل الدراسي</a>
+                {% if can_search_records %}<a href="{% url 'student_record_search' %}">البحث الأكاديمي</a>{% endif %}
+                {% if can_browse %} <a href="{% url 'student_library' %}">المكتبة</a> {% endif %}
+                {% if can_write_tips %}<a href="{% url 'student_my_tips' %}">نصائحي الدراسية</a>
+                    <a href="{% url 'student_contributions' %}">مساهماتي</a>{% endif %}
+                {% if can_rank %} <a href="{% url 'student_rankings' %}">لوائح الشرف</a> {% endif %}
+            </nav>
+        </div>
+    </header>
+    <main class="frame" id="main" tabindex="-1">{% block content %}{% endblock %}</main>
+</body>
+</html>

@@ -1,0 +1,33 @@
+{% if periods %}
+    <section aria-labelledby="academic-status-title">
+        <h2 id="academic-status-title">تقييم الأعوام الأكاديمية</h2>
+        <ul>
+            {% for period in periods %}
+                <li>
+                    <strong><bdi>{{ period.label }}</bdi></strong>
+                    {% if period.updating %} · قيد التحديث
+                    {% elif period.result.promotion == 'pass' %} · ناجح
+                    {% elif period.result.promotion == 'promoted' %} · منقول
+                    {% elif period.result.promotion == 'fail' %} · راسب
+                    {% else %} · بانتظار اكتمال التقييم
+                    {% endif %}
+                    {% if period.policy_version %} · إصدار القواعد <bdi>{{ period.policy_version }}</bdi>{% endif %}
+                    {% if period.result.carried_courses %} · عدد المقررات المحمولة <bdi>{{ period.result.carried_courses|length }}</bdi>{% endif %}
+                    {% if period.result.cumulative %} · تراكمي <bdi>{{ period.result.cumulative }}%</bdi>{% endif %}
+                    {% if period.carried %}<p>المقررات المحمولة · {{ period.carried|join:"، " }}</p>{% endif %}
+                    {% if period.updating %}<p>آخر تقييم محسوب في <bdi>{{ period.computed_at|date:"Y-m-d" }}</bdi></p>{% endif %}
+                    {% for study, average in period.result.annual.items %}
+                        {% if average %}<p>معدل مقررات السنة {{ study }} · <bdi>{{ average }}%</bdi></p>{% endif %}
+                    {% endfor %}
+                    {% if period.outstanding %}<p>مقررات لم تُجتز · {{ period.outstanding|join:"، " }}</p>{% endif %}
+                    {% if period.unattempted %}<p>مقررات بلا محاولة مؤهلة · {{ period.unattempted|join:"، " }}</p>{% endif %}
+                    {% for course in period.course_attempts %}
+                        <p>{{ course.name }} · المحاولات المؤهلة {{ course.count }}{% if course.assisted %} · نجاح بالمساعدة وفق القواعد المذكورة{% endif %}</p>
+                    {% endfor %}
+                    {% if period.result.supplementary_eligible != None %}<p>استحقاق الدورة التكميلية · {{ period.result.supplementary_eligible|yesno:"مؤهل,غير مؤهل" }}</p>{% endif %}
+                    {% if period.result.graduation_eligible != None %}<p>استحقاق التخرج · {{ period.result.graduation_eligible|yesno:"مؤهل,غير مؤهل" }}</p>{% endif %}
+                </li>
+            {% endfor %}
+        </ul>
+    </section>
+{% endif %}

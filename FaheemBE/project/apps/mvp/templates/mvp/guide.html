@@ -1,0 +1,42 @@
+{% extends "mvp/layout.html" %}
+
+{% block title %}دليل المراجعة · فهيم{% endblock %}
+
+{% block content %}
+<header class="page-heading"><h1>دليل المراجعة</h1></header>
+<section class="sheet">
+    {% if guide.assessment %}
+        <p>مراجعة الدورة {{ guide.assessment.session }} · <bdi>{{ guide.assessment.academic_year }}</bdi></p>
+    {% endif %}
+    {% if guide.state == 'queued' %}
+        <p role="status">الدليل قيد الإعداد. حدّث الصفحة للتحقق من حالته.</p>
+    {% elif guide.state != 'ready' %}
+        <p role="status">الدليل غير متاح. يمكنك الرجوع إلى المصادر أدناه.</p>
+    {% endif %}
+    {% if guide.plan.type == 'generated' %}
+        <h2>خطة مراجعة مستندة إلى المصادر</h2>
+        <p>وقت المراجعة <bdi>{{ guide.plan.review_minutes }}</bdi> دقيقة.</p>
+        <ol>{% for step in guide.plan.steps %}
+            <li>{{ step.instruction }} · <bdi>{{ step.minutes }}</bdi> دقيقة
+                <blockquote>{{ step.citation.quote }} <a href="{% url 'student_download' step.citation.source_id %}">المصدر</a></blockquote>
+            </li>
+        {% endfor %}</ol>
+    {% elif guide.plan %}
+        <h2>خطة المراجعة بالمقتطفات</h2>
+        <p>الوقت المقترح <bdi>{{ guide.plan.review_minutes }}</bdi> دقيقة.</p>
+        <ol>{% for step in guide.plan.steps %}<li>{{ step }}</li>{% endfor %}</ol>
+    {% endif %}
+    {% if guide.plan.type != 'generated' %}{% for quote in guide.guide %}
+        <blockquote>{{ quote.quote }} <a href="{% url 'student_download' quote.source_id %}">المصدر</a></blockquote>
+    {% endfor %}{% endif %}
+    <h2>المصادر</h2>
+    <ul class="resources">
+        {% for item in guide.sources %}
+            <li><a href="{% url 'student_download' item.id %}">{{ item.title }}</a>
+                {% if item.syllabus_section %}<small>{{ item.syllabus_section }}</small>{% endif %}</li>
+        {% empty %}
+            <li>لا توجد مواد منشورة لهذا المقرر.</li>
+        {% endfor %}
+    </ul>
+</section>
+{% endblock %}

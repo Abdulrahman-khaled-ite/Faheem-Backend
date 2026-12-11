@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ar-SY" dir="rtl">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% if single %}إشعار نتيجة{% else %}كشف العلامات{% endif %} · فهيم</title>
+    <style>
+        @page { size: A4; margin: 18mm; }
+        body { font-family: "Noto Sans Arabic", "Segoe UI", sans-serif; color: #162737; line-height: 1.65; }
+        header { border-block-end: 2px solid #305c5e; margin-block-end: 1rem; padding-block-end: .75rem; }
+        table { width: 100%; border-collapse: collapse; }
+        th, td { text-align: start; padding: .45rem; border-block-end: 1px solid #afbebd; }
+        tr { break-inside: avoid; }
+        bdi { direction: ltr; unicode-bidi: isolate; }
+        .progress { list-style: none; padding: 0; }
+        .progress li { margin-block-end: .6rem; break-inside: avoid; }
+        .progress-track { background: #e3eae9; height: .55rem; }
+        .progress-mark { background: #20605c; height: 100%; }
+        @media print { .actions { display: none; } }
+        @media screen and (max-width: 40rem) {
+            body { overflow-wrap: anywhere; }
+            th, td { padding: .3rem; }
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <p>فهيم · كلية الهندسة المعلوماتية</p>
+        <h1 id="report-title">{% if single %}إشعار نتيجة{% else %}كشف العلامات{% endif %}</h1>
+        <p>{{ report.record.official_name }}</p>
+    </header>
+    <main>
+        <div class="actions"><a href="?pdf=1">تنزيل بصيغة PDF</a>
+            {% if telegram_delivery %}
+                <form method="post" action="{% if single %}{% url 'student_request_scope_telegram_report' scope %}{% else %}{% url 'student_request_telegram_report' %}{% endif %}">
+                    {% csrf_token %}
+                    <button type="submit">إرسال التقرير إلى تيليغرام</button>
+                </form>
+            {% endif %}
+        </div>
+        <table aria-labelledby="report-title">
+            <thead><tr><th scope="col">المقرر</th><th scope="col">العام الأكاديمي</th><th scope="col">الدورة</th><th scope="col">العلامة</th></tr></thead>
+            <tbody>
+                {% for row in report.attempts %}
+                    <tr><td>{{ row.course }}</td><td><bdi>{{ row.academic_year }}</bdi></td>
+                        <td>{{ row.session }}</td><td><bdi>{{ row.final_mark|default_if_none:"قيد التحقق" }}</bdi>
+                        {% if row.publication_version %}<small>· نشر الكلية {{ row.publication_version }} · <bdi>{{ row.result_published_at|date:"Y-m-d" }}</bdi></small>{% endif %}</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% if not single and report.evaluation.result.cumulative %}
+            <p>المعدل التراكمي <bdi>{{ report.evaluation.result.cumulative }}</bdi></p>
+        {% endif %}
+        {% if not single %}
+            {% include 'mvp/progress.html' with progress=report.progress %}
+            {% include 'mvp/academic_periods.html' with periods=report.academic_periods %}
+        {% endif %}
+    </main>
+</body>
+</html>
