@@ -10,15 +10,22 @@
     {% endif %}
     {% if guide.state == 'queued' %}
         <p role="status">الدليل قيد الإعداد. حدّث الصفحة للتحقق من حالته.</p>
-    {% elif guide.state != 'ready' %}
+    {% elif guide.state == 'ready' %}
+        {% if guide.generated_at or guide.model_version %}
+            <p><small>{% if guide.generated_at %}وقت التوليد <bdi>{{ guide.generated_at|date:"Y-m-d H:i" }}</bdi>{% endif %}{% if guide.generated_at and guide.model_version %} · {% endif %}{% if guide.model_version %}إصدار النموذج <bdi>{{ guide.model_version }}</bdi>{% endif %}</small></p>
+        {% endif %}
+        {% if guide.uncertainty %}<p role="note">{{ guide.uncertainty }}</p>{% endif %}
+        {% if guide.missing_topics %}<p>محاور تفتقر إلى تغطية مصدرية كافية: {{ guide.missing_topics|join:"، " }}</p>{% endif %}
+    {% else %}
         <p role="status">الدليل غير متاح. يمكنك الرجوع إلى المصادر أدناه.</p>
+        <form method="post" action="{% url 'student_guide_refresh' guide.id %}">{% csrf_token %}<button type="submit">إعادة طلب التوليد</button></form>
     {% endif %}
     {% if guide.plan.type == 'generated' %}
-        <h2>خطة مراجعة مستندة إلى المصادر</h2>
+        <h2>خطة مراجعة استرشادية مستندة إلى المصادر</h2>
         <p>وقت المراجعة <bdi>{{ guide.plan.review_minutes }}</bdi> دقيقة.</p>
         <ol>{% for step in guide.plan.steps %}
             <li>{{ step.instruction }} · <bdi>{{ step.minutes }}</bdi> دقيقة
-                <blockquote>{{ step.citation.quote }} <a href="{% url 'student_download' step.citation.source_id %}">المصدر</a></blockquote>
+                <blockquote><small>مقتطف نصي من المصدر</small> · {{ step.citation.quote }} <a href="{% url 'student_download' step.citation.source_id %}">المصدر</a></blockquote>
             </li>
         {% endfor %}</ol>
     {% elif guide.plan %}
@@ -27,13 +34,22 @@
         <ol>{% for step in guide.plan.steps %}<li>{{ step }}</li>{% endfor %}</ol>
     {% endif %}
     {% if guide.plan.type != 'generated' %}{% for quote in guide.guide %}
-        <blockquote>{{ quote.quote }} <a href="{% url 'student_download' quote.source_id %}">المصدر</a></blockquote>
+        <blockquote><small>مقتطف نصي من المصدر</small> · {{ quote.quote }} <a href="{% url 'student_download' quote.source_id %}">المصدر</a></blockquote>
     {% endfor %}{% endif %}
     <h2>المصادر</h2>
     <ul class="resources">
         {% for item in guide.sources %}
             <li><a href="{% url 'student_download' item.id %}">{{ item.title }}</a>
-                {% if item.syllabus_section %}<small>{{ item.syllabus_section }}</small>{% endif %}</li>
+                {% if item.syllabus_section %}<small>{{ item.syllabus_section }}</small>{% endif %}
+                <details>
+                    <summary>الإبلاغ عن خطأ في المصدر</summary>
+                    <form method="post" action="{% url 'student_material_report' item.id %}">
+                        {% csrf_token %}
+                        <input type="hidden" name="reason" value="incorrect">
+                        <button type="submit">إرسال بلاغ خطأ</button>
+                    </form>
+                </details>
+            </li>
         {% empty %}
             <li>لا توجد مواد منشورة لهذا المقرر.</li>
         {% endfor %}

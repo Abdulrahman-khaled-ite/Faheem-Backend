@@ -171,7 +171,7 @@ MVP_CONFIG.update({
         'ranking_ties', 'faculty_drive_credentials', 'managed_drive_credentials', 'managed_drive_folder',
         'ingestion_token', 'phone_verifier_url', 'phone_verifier_token', 'phone_verifier_approval',
         'pdf_renderer', 'checkpoint_key', 'claim_candidate_approval', 'record_directory_approval',
-        'guide_model_version', 'guide_model_approval',
+        'guide_model_version', 'guide_model_approval', 'marks_source_disclosure',
         'telegram_polling_token',
     )
 })
@@ -201,8 +201,10 @@ MVP_CONFIG.update({
     'session_hours': env.int('FAHEEM_SESSION_HOURS', default=12),
     'phone_proof_attempts': max(1, min(10, env.int('FAHEEM_PHONE_PROOF_ATTEMPTS', default=5))),
     'login_phone_limit': max(1, env.int('FAHEEM_LOGIN_PHONE_LIMIT', default=8)),
+    'claim_candidate_limit': max(1, min(50, env.int('FAHEEM_CLAIM_CANDIDATE_LIMIT', default=15))),
     'reset_cooldown_seconds': max(1, min(600, env.int('FAHEEM_RESET_COOLDOWN_SECONDS', default=60))),
     'alert_window_minutes': env.int('FAHEEM_ALERT_WINDOW_MINUTES', default=10),
+    'component_only_updates': env.bool('FAHEEM_COMPONENT_ONLY_UPDATES', default=True),
     'pdf_limit': 16 * 1024 * 1024,
 })
 

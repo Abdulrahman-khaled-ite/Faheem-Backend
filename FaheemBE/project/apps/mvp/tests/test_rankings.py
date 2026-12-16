@@ -213,3 +213,57 @@ class HonourBoardTest(PublicationFixture, TestCase):
         self.client.logout()
         self.assertEqual(401, self.client.get("/rankings").status_code)
         self.assertEqual(401, self.client.get("/api/v1/rankings", {"scope": "overall"}).status_code)
+
+    def test_overall_and_cohort_rankings_cap_at_50_entries_with_competition_ties(self):
+        insert("departments", {"code": "CS", "name": "البرمجيات"}, ignore=True)
+        insert("academic_years", {"start_year": 2025, "label": "2025-2026"}, ignore=True)
+        year_id = one("SELECT id FROM faheem_mvp.academic_years WHERE start_year=2025")["id"]
+        level_id = 4
+        policy_id = self._policy(2025, "rules-2025")
+
+        for idx in range(1, 54):
+            name = f"طالب شرف {idx:03d}"
+            rec_id = insert(
+                "academic_records",
+                {
+                    "university_id": f"HON-{idx:03d}",
+                    "official_name": name,
+                    "normalized_name": name,
+                    "department_code": "CS",
+                    "provenance": "faculty",
+                },
+                returning="id",
+            )
+            if idx <= 48:
+                mark = 99.0 - (idx - 1) * 0.5
+                stale = False
+            elif idx <= 51:
+                mark = 70.0
+                stale = False
+            elif idx == 52:
+                mark = 69.0
+                stale = False
+            else:
+                mark = 99.99
+                stale = True
+            self._period(rec_id, year_id, level_id, mark, policy_id)
+            self._state(rec_id, mark, stale=stale)
+
+        for scope, key in (("overall", ""), ("study_year", "4/2025")):
+            board = academic.ranking_board(scope, key)
+            self.assertEqual("updating", board["state"])
+            self.assertEqual(50, len(board["items"]))
+            self.assertEqual("99.00", board["items"][0]["score"])
+            self.assertEqual(49, board["items"][48]["position"])
+            self.assertEqual(49, board["items"][49]["position"])
+            self.assertEqual("70.00", board["items"][48]["score"])
+            self.assertEqual("70.00", board["items"][49]["score"])
+            scores = [row["score"] for row in board["items"]]
+            self.assertNotIn("99.99", scores)
+            self.assertNotIn("69.00", scores)
+
+        web_resp = self.client.get("/rankings", {"scope": "overall"})
+        self.assertEqual(200, web_resp.status_code)
+        self.assertIn("99.00%", web_resp.content.decode())
+        tg_top = command(self.chat, "/rankings overall")
+        self.assertIn("99.00", tg_top)

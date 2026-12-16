@@ -10,6 +10,8 @@ from uuid import uuid4
 from django.conf import settings
 from django.db import transaction
 from django.utils.timezone import now
+import httpx
+from google.auth.exceptions import GoogleAuthError
 from redis import Redis, RedisError
 
 from .academic import EVALUATION_BATCH_SIZE, refresh_evaluations
@@ -24,12 +26,14 @@ from .telemetry import request_latency
 
 
 LOG = logging.getLogger(__name__)
-_EVALUATION = {"MarksPublicationCommitted", "AcademicPolicyActivated", "AcademicCurriculumUpdated",
+_EVALUATION = {"MarksPublicationCommitted", "AcademicPolicyActivated", "AcademicPolicyRolledBack",
+               "PromotionLimitOverrideChanged", "AcademicCurriculumUpdated",
                "AcademicDepartmentAssigned", "YearEndEvidenceUpdated",
                "CarriedCourseOverrideChanged", "AssessmentEnrollmentUpdated", "OfficialIdentityReconciled"}
 _EVALUATION_BATCH_SIZE = EVALUATION_BATCH_SIZE
 _RECOVERY_ACTIONS = (
     "official_identity_merged", "official_identity_year_reassigned", "official_identity_overlap_reconciled",
+    "official_identity_intent_staged", "official_identity_created_in_publication",
     "drive_root_disabled", "material_withdrawn", "course_resource_withdrawn", "study_tip_withdrawn",
     "guide_assessment_source_revoked",
 )
@@ -114,7 +118,17 @@ def set_root_active(actor, root_id, state, evidence):
             execute("UPDATE faheem_mvp.drive_scan_runs SET state='cancelled' WHERE root_id=%s AND state='running'", (root_id,))
             execute("UPDATE faheem_mvp.drive_rescan_requests SET completed_at=now() WHERE root_id=%s AND completed_at IS NULL",
                     (root_id,))
+            for material in query("""
+                SELECT m.id FROM faheem_mvp.educational_materials m
+                JOIN faheem_mvp.source_revisions r ON r.id=m.source_revision_id
+                JOIN faheem_mvp.drive_files f ON f.id=r.file_id
+                WHERE f.root_id=%s AND m.withdrawn_at IS NULL
+            """, (root_id,)):
+                execute("UPDATE faheem_mvp.guide_requests SET state='unavailable',result=NULL,plan=NULL WHERE source_ids @> %s",
+                        (json_value([str(material["id"])]),))
         audit("drive_root_activated" if enabled else "drive_root_disabled", actor, root_id, evidence)
+        return True
+    return False
 
 
 def _scan_route(drive, root, *, page_limit=20, reconcile_limit=100):
@@ -209,7 +223,7 @@ def dispatch_marks(queue=None):
     queue = queue or queue_connection()
     jobs = query("""
         SELECT id FROM faheem_mvp.processing_jobs
-        WHERE state IN ('queued','running','waiting_source')
+        WHERE state IN ('queued','running','waiting_source','extracting')
           AND (lease_until IS NULL OR lease_until<=now())
           AND (next_attempt_at IS NULL OR next_attempt_at<=now())
         ORDER BY updated_at,id LIMIT 100
@@ -374,7 +388,14 @@ def send_alerts(send):
         UPDATE faheem_mvp.notification_attempts SET state='unknown',updated_at=now()
         WHERE state='sending' AND updated_at<now()-interval '3 minutes'
     """)
-    recipients = query("SELECT DISTINCT telegram_id FROM faheem_mvp.notification_attempts WHERE state='pending' ORDER BY telegram_id LIMIT 50")
+    window = max(0, int(config("alert_window_minutes") or 0))
+    recipients = query("""
+        SELECT telegram_id FROM faheem_mvp.notification_attempts
+        WHERE state='pending'
+        GROUP BY telegram_id
+        HAVING %s = 0 OR bool_or(attempt_kind='manual') OR min(updated_at)<=now()-make_interval(mins => %s)
+        ORDER BY telegram_id LIMIT 50
+    """, (window, window))
     for row in recipients:
         recipient = row["telegram_id"]
         with transaction.atomic():
@@ -424,6 +445,7 @@ def resend(actor, previous, reason, accept_unknown=False):
     """, (prior["event_id"], prior["telegram_id"])), 409)
     insert("notification_attempts", {"id": uuid4(), "event_id": prior["event_id"], "telegram_id": prior["telegram_id"],
         "attempt_kind": "manual", "state": "pending", "requested_by": actor, "reason": reason})
+    audit("alert_manual_resend_requested", actor, previous, reason)
 
 
 def _queue_depth():
@@ -449,13 +471,54 @@ def _delivery_backlog():
 def _source_freshness():
     return one("""
         SELECT max(extract(epoch FROM now()-COALESCE(s.last_completed,r.approved_at)))::integer AS drive_poll_age_seconds,
-               count(*) FILTER (WHERE COALESCE(s.last_completed,r.approved_at)<now()-%s::interval) AS stale_drive_roots
+               count(*) FILTER (WHERE COALESCE(s.last_completed,r.approved_at)<now()-%s::interval) AS stale_drive_roots,
+               count(*) FILTER (WHERE latest.failure_count>0) AS drive_scan_failures,
+               (SELECT count(*) FROM faheem_mvp.drive_file_dispositions d
+                JOIN faheem_mvp.faculty_roots fr ON fr.id=d.root_id WHERE fr.active) AS quarantined_drive_files
         FROM faheem_mvp.faculty_roots r LEFT JOIN LATERAL (
             SELECT max(completed_at) AS last_completed FROM faheem_mvp.drive_scan_runs WHERE root_id=r.id AND state='completed'
-        ) s ON true
+        ) s ON true LEFT JOIN LATERAL (
+            SELECT failure_count FROM faheem_mvp.drive_scan_runs WHERE root_id=r.id ORDER BY started_at DESC LIMIT 1
+        ) latest ON true
         WHERE r.active AND ((r.scope_id IS NOT NULL AND %s) OR (r.scope_id IS NULL AND %s))
     """, (timedelta(minutes=3 * max(1, config("poll_interval_minutes"))),
           config("official_ingestion"), config("content_publication")))
+
+
+def _drive_sync_lag():
+    """Measure redacted provider change-to-discovery and change-to-visibility lag over 24 hours."""
+    discovery = one("""
+        SELECT count(*) AS samples,
+               round(percentile_cont(0.95) WITHIN GROUP (
+                   ORDER BY GREATEST(0, extract(epoch FROM o.observed_at-o.modified_at))
+               )::numeric,1)::double precision AS p95_seconds,
+               max(GREATEST(0, extract(epoch FROM o.observed_at-o.modified_at)))::integer AS max_seconds
+        FROM faheem_mvp.source_metadata_observations o
+        WHERE o.revision_id IS NOT NULL AND o.observed_at>now()-interval '1 day'
+    """)
+    visibility = one("""
+        WITH items AS (
+            SELECT GREATEST(0, extract(epoch FROM p.committed_at-o.modified_at)) AS lag_seconds
+            FROM faheem_mvp.publication_versions p
+            JOIN faheem_mvp.processing_jobs j ON j.id=p.job_id
+            JOIN faheem_mvp.source_metadata_observations o ON o.id=j.observation_id
+            WHERE p.committed_at>now()-interval '1 day'
+            UNION ALL
+            SELECT GREATEST(0, extract(epoch FROM m.published_at-o.modified_at)) AS lag_seconds
+            FROM faheem_mvp.educational_materials m
+            JOIN LATERAL (
+                SELECT o.modified_at FROM faheem_mvp.source_metadata_observations o
+                WHERE o.revision_id=m.source_revision_id
+                ORDER BY (o.observed_at<=m.published_at) DESC,o.provider_version DESC LIMIT 1
+            ) o ON true
+            WHERE m.source_class='faculty' AND m.published_at>now()-interval '1 day'
+        )
+        SELECT count(*) AS samples,
+               round(percentile_cont(0.95) WITHIN GROUP (ORDER BY lag_seconds)::numeric,1)::double precision AS p95_seconds,
+               max(lag_seconds)::integer AS max_seconds
+        FROM items
+    """)
+    return {"change_to_discovery": discovery, "change_to_visibility": visibility}
 
 
 def _derived_freshness():
@@ -511,7 +574,8 @@ def operational_metrics():
                (SELECT count(*) FROM faheem_mvp.notification_attempts WHERE updated_at>now()-interval '1 day'
                  AND state='failed') AS telegram_alert_failures_24h
     """)
-    return {**_source_freshness(), "derived_state_stale_total": _derived_freshness()["derived_state_stale_total"],
+    return {**_source_freshness(), "drive_sync_lag_last_day": _drive_sync_lag(),
+            "derived_state_stale_total": _derived_freshness()["derived_state_stale_total"],
             "outbox_pending_age_seconds": max(0, round((now() - pending["oldest"]).total_seconds())) if pending["oldest"] else 0,
             "request_latency_last_hour": request_latency(), "operations_last_day": stages,
             "open_incidents": query("""
@@ -528,7 +592,7 @@ def status():
     stages = one("""
         SELECT
             (SELECT round(extract(epoch FROM now()-min(updated_at))) FROM faheem_mvp.processing_jobs
-                WHERE state IN ('queued','running','waiting_source')) AS oldest_marks_seconds,
+                WHERE state IN ('queued','running','waiting_source','extracting')) AS oldest_marks_seconds,
             (SELECT round(extract(epoch FROM now()-min(requested_at))) FROM faheem_mvp.guide_requests
                 WHERE state='queued') AS oldest_guide_seconds,
             (SELECT count(*) FROM faheem_mvp.guide_requests WHERE completed_at>now()-interval '1 day') AS guides_completed_24h,
@@ -547,7 +611,17 @@ def status():
             "queue_depth": depth, "recovery_hold": recovery_held(), **_source_freshness(),
             "derived_state_stale_total": _derived_freshness()["derived_state_stale_total"],
             "pending_rescans": one("SELECT count(*) AS count FROM faheem_mvp.drive_rescan_requests WHERE completed_at IS NULL")["count"],
-            "unavailable_managed_copies": one("SELECT count(*) AS count FROM faheem_mvp.managed_copy_checks WHERE state='unavailable'")["count"],
+            "unavailable_managed_copies": one("""
+                SELECT count(*) AS count FROM faheem_mvp.managed_copy_checks c
+                WHERE c.state='unavailable' AND (
+                    (c.kind='marks' AND EXISTS (
+                        SELECT 1 FROM faheem_mvp.managed_copies m WHERE m.id::text=c.reference AND m.revoked_at IS NULL
+                    ))
+                    OR (c.kind='material' AND EXISTS (
+                        SELECT 1 FROM faheem_mvp.educational_materials m WHERE m.id::text=c.reference AND m.withdrawn_at IS NULL
+                    ))
+                )
+            """)["count"],
             "queued_faculty_materials": one("SELECT count(*) AS count FROM faheem_mvp.faculty_material_jobs WHERE state='queued'")["count"]}
 
 
@@ -563,6 +637,12 @@ def operation_status(reference, *, include_deliveries=False):
             SELECT attempt,state,last_sequence,started_at,terminal_at,reason,layout_id FROM faheem_mvp.processing_attempts
             WHERE job_id=%s ORDER BY attempt DESC LIMIT 5
         """, (reference,))
+        marks["row_dispositions"] = query("""
+            SELECT disposition,resolution,count(*) AS rows
+            FROM faheem_mvp.processing_row_evidence
+            WHERE job_id=%s AND attempt=%s
+            GROUP BY disposition,resolution ORDER BY disposition,resolution
+        """, (reference, marks["attempt"]))
         result = {"kind": "marks", **marks}
     else:
         result = one("""
@@ -639,14 +719,22 @@ def recovery_evidence(subject):
     """, (subject, subject, list(_RECOVERY_ACTIONS)))
 
 
+def _verify_retired_copy(drive, provider_id):
+    """Attempt guarded managed-copy deletion without aborting sibling cleanup on transient failures."""
+    try:
+        return bool(drive.delete_managed(provider_id))
+    except (DriveError, GoogleAuthError, OSError, ValueError, httpx.HTTPError):
+        return False
+
+
 def run_retention(drive=None):
     if recovery_held():
         return
     _expire_security_audit()
     for statement in (
+        "DELETE FROM faheem_mvp.claim_candidates WHERE expires_at<now()",
         "DELETE FROM faheem_mvp.identity_challenges WHERE expires_at<now()",
         "DELETE FROM faheem_mvp.record_claim_invitations WHERE expires_at<now()",
-        "DELETE FROM faheem_mvp.claim_candidates WHERE expires_at<now()",
         "DELETE FROM faheem_mvp.mvp_rate_limits WHERE expires_at<now()-interval '15 minutes'",
         "DELETE FROM faheem_mvp.student_sessions WHERE expires_at<now()",
         "DELETE FROM faheem_mvp.password_reset_requests WHERE requested_at<now()-interval '1 day'",
@@ -662,8 +750,23 @@ def run_retention(drive=None):
         """DELETE FROM faheem_mvp.notification_attempts WHERE updated_at<now()-interval '30 days'
            AND state IN ('sent','failed','unknown')""",
         "DELETE FROM faheem_mvp.telegram_updates WHERE completed_at<now()-interval '30 days'",
+        "DELETE FROM faheem_mvp.telegram_callbacks WHERE expires_at<now()",
+        """DELETE FROM faheem_mvp.managed_copy_checks c WHERE
+           (c.kind='marks' AND NOT EXISTS (
+               SELECT 1 FROM faheem_mvp.managed_copies m WHERE m.id::text=c.reference AND m.revoked_at IS NULL
+           ))
+           OR (c.kind='material' AND NOT EXISTS (
+               SELECT 1 FROM faheem_mvp.educational_materials m WHERE m.id::text=c.reference AND m.withdrawn_at IS NULL
+           ))""",
     ):
         execute(statement)
+    for row in query("""
+        UPDATE faheem_mvp.contributions
+        SET state='rejected',scanner_state=COALESCE(scanner_state,'unavailable')
+        WHERE state='submitted' AND created_at<now()-interval '7 days'
+        RETURNING id
+    """):
+        audit("contribution_quarantine_expired", None, row["id"])
     for row in query("""
         SELECT job_id,attempt,digest FROM faheem_mvp.processing_artifacts WHERE expires_at<=now() AND deleted_at IS NULL LIMIT 100
     """):
@@ -693,7 +796,7 @@ def run_retention(drive=None):
                         SELECT provider_id FROM faheem_mvp.{table} WHERE id=%s AND {revoked} IS NOT NULL
                         AND deletion_verified_at IS NULL FOR UPDATE
                     """, (row["id"],))
-                    if current and drive.delete_managed(current["provider_id"]):
+                    if current and _verify_retired_copy(drive, current["provider_id"]):
                         execute(f"UPDATE faheem_mvp.{table} SET deletion_verified_at=now() WHERE id=%s", (row["id"],))
         for row in query("""
             SELECT r.provider_id FROM faheem_mvp.retired_managed_files r WHERE r.deletion_verified_at IS NULL
@@ -701,12 +804,12 @@ def run_retention(drive=None):
             AND NOT EXISTS (SELECT 1 FROM faheem_mvp.educational_materials m WHERE m.provider_id=r.provider_id)
             ORDER BY r.retired_at LIMIT 25
         """):
-            if drive.delete_managed(row["provider_id"]):
+            if _verify_retired_copy(drive, row["provider_id"]):
                 execute("UPDATE faheem_mvp.retired_managed_files SET deletion_verified_at=now() WHERE provider_id=%s",
                         (row["provider_id"],))
 
 
-CHECKPOINT_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8)
+CHECKPOINT_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
 CURRENT_CHECKPOINT_VERSION = CHECKPOINT_VERSIONS[-1]
 
 
@@ -811,6 +914,31 @@ def checkpoint(version=CURRENT_CHECKPOINT_VERSION):
         with_evaluation_progress = (
             current + identity_and_governance + delivery_and_sources + enrollment_history + password_recovery + evaluation_progress
         )
+        with_catalogue = with_evaluation_progress + catalogue_and_source_approvals + recovery_approvals
+        managed_copy_locations = (("managed_copies", "id,folder_id", "id"),)
+        with_copy_locations = with_catalogue + managed_copy_locations
+        ingestion_and_identity = (
+            ("processing_row_evidence", "job_id,attempt,evidence_key,row_ref,academic_record_id,disposition,retained_revision_id,resolution",
+             "job_id,attempt,evidence_key"),
+            ("official_identity_intents", "observation_id,row_ref,exam_number,university_id,evidence_ref,evidence_origin,consumed_at,academic_record_id",
+             "observation_id,row_ref"),
+            ("yearly_exam_identities", "academic_year_id,exam_number,evidence_origin", "academic_year_id,exam_number"),
+        )
+        policy_governance = (
+            ("academic_policies", "id,citation,effective_from,effective_to,departments,study_years,precedence,"
+                                  "retroactive,retroactivity_authority_ref,supersedes_policy_id,superseded_at,"
+                                  "superseded_by,rolled_back_at", "id"),
+            ("academic_policy_events", "id,policy_id,related_policy_id,event_type,actor,authority_ref,"
+                                       "prior_authority_ref,retroactivity_authority_ref,reason", "id"),
+            ("promotion_limit_overrides", "id,academic_year_id,policy_id,prior_limit,override_limit,study_years,"
+                                          "departments,signer,reason,evidence_ref,retroactive,retroactivity_authority_ref,"
+                                          "revoked_at", "id"),
+        )
+        s10_resources_and_attribution = (
+            ("contributions", "id,attribution_consent", "id"),
+            ("course_resources", "id,account_id,state,setup_steps,software_attachment_id,zanqa_section,"
+                                 "revision_day,reviewed_by,academic_year_id", "id"),
+        )
         protected = {
             1: legacy,
             2: current,
@@ -819,7 +947,11 @@ def checkpoint(version=CURRENT_CHECKPOINT_VERSION):
             5: current + identity_and_governance + delivery_and_sources + enrollment_history,
             6: current + identity_and_governance + delivery_and_sources + enrollment_history + password_recovery,
             7: with_evaluation_progress,
-            8: with_evaluation_progress + catalogue_and_source_approvals + recovery_approvals,
+            8: with_catalogue,
+            9: with_copy_locations,
+            10: with_copy_locations + ingestion_and_identity,
+            11: with_copy_locations + ingestion_and_identity + policy_governance,
+            12: with_copy_locations + ingestion_and_identity + policy_governance + s10_resources_and_attribution,
         }[version]
         for table, fields, order in protected:
             fingerprint.update((table + "\n").encode())

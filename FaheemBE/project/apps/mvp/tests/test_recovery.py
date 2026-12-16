@@ -10,10 +10,11 @@ from django.conf import settings
 from django.core.management import CommandError, call_command
 from django.db import connection
 from django.test import TransactionTestCase
+from django.utils.timezone import now
 
-from .. import academic, admin_access, content, identity, operations, pilot, recovery, reference
+from .. import academic, admin_access, content, identity, operations, pilot, recovery, reference, telegram
 from ..publication import emit, invalidate
-from ..support import Rejected, digest, encoded, execute, insert, one, query
+from ..support import Rejected, digest, encoded, execute, insert, json_value, one, query
 from .test_publication import PublicationFixture
 
 
@@ -52,6 +53,30 @@ class RestorePreparationTest(PublicationFixture, TransactionTestCase):
             self.assertEqual("waiting", admin_access.approve_recovery(91, request))
             self.assertFalse(operations.verify_checkpoint(before))
             self.assertTrue(operations.verify_checkpoint(legacy))
+            revision, _ = self.observe("checkpoint-folder", 1)
+            legacy_v8 = operations.checkpoint(8)
+            before = operations.checkpoint()
+            execute("UPDATE faheem_mvp.managed_copies SET folder_id='platform-year' WHERE revision_id=%s", (revision,))
+            self.assertFalse(operations.verify_checkpoint(before))
+            self.assertTrue(operations.verify_checkpoint(legacy_v8))
+            legacy_v9 = operations.checkpoint(9)
+            before = operations.checkpoint()
+            execute("UPDATE faheem_mvp.yearly_exam_identities SET evidence_origin=%s WHERE academic_year_id=%s AND exam_number='1'",
+                    (digest("origin-v10"), self.year))
+            self.assertFalse(operations.verify_checkpoint(before))
+            self.assertTrue(operations.verify_checkpoint(legacy_v9))
+            pol = insert("academic_policies", {"id": uuid4(), "version": "cp-v11", "first_year": 2025, "last_year": 2025,
+                         "rules": json_value({"pass_mark": 60, "eligible_session_orders": [1],
+                                              "include_missing_attempts": False, "promotion_limit": 4, "assistance": []}),
+                         "authority_ref": "cp-auth", "activated_at": "2025-01-01"}, returning="id")
+            legacy_v10 = operations.checkpoint(10)
+            before = operations.checkpoint()
+            insert("promotion_limit_overrides", {"academic_year_id": self.year, "policy_id": pol, "prior_limit": 4,
+                   "override_limit": 6, "signer": 90, "reason": "CP_CHECK", "evidence_ref": "cp-ov"})
+            insert("academic_policy_events", {"policy_id": pol, "event_type": "activated", "actor": 90,
+                   "authority_ref": "cp-auth", "reason": "ACTIVATED"})
+            self.assertFalse(operations.verify_checkpoint(before))
+            self.assertTrue(operations.verify_checkpoint(legacy_v10))
             self.assertTrue(operations.verify_checkpoint(operations.checkpoint()))
 
     def test_restore_verifies_latest_pending_faculty_teaching_snapshot(self):
@@ -353,3 +378,111 @@ class RestorePreparationTest(PublicationFixture, TransactionTestCase):
             identity.authenticate(session)
         with self.assertRaises(Rejected):
             identity.bind(8888, binding_code)
+
+    def test_s12_restore_revokes_callbacks_verifies_v12_and_validates_backup_archive_safety(self):
+        import csv
+        import importlib.util
+        import tarfile
+
+        self.seed()
+        self.observe("s12-restore-v12", 1)
+        body = b"%PDF-1.7 s12 restore"
+        revision = one("SELECT id,snapshot_ref FROM faheem_mvp.source_revisions WHERE digest=%s", (digest("s12-restore-v12"),))
+        execute("UPDATE faheem_mvp.source_revisions SET digest=%s,byte_size=%s WHERE id=%s",
+                (digest(body), len(body), revision["id"]))
+        job = self.prepare()
+        self.assertEqual("published", self.finish(job, [self.row(1, 82)]))
+        course = one("SELECT course_id FROM faheem_mvp.publication_scopes WHERE id=%s", (self.scope,))["course_id"]
+        account = insert("student_accounts", {"phone": "0912345615", "display_name": "S12 Restore",
+                         "phone_evidence_ref": "s12-phone", "password_hash": "unused"}, returning="id")
+        withdrawn_mat = insert("educational_materials", {
+            "id": uuid4(), "course_id": course, "provider_id": "s12-retired-mat", "source_class": "contribution",
+            "category": "summary", "title": "مساهمة مسحوبة", "search_title": "مساهمه مسحوبه",
+            "rights_ref": "s12-rights", "attribution": "مساهمة: S12", "digest": digest("s12-mat"), "byte_size": 64,
+            "withdrawn_at": now(), "deletion_verified_at": now(),
+        }, returning="id")
+        cb_token = telegram.callback_token(9501, "/profile")
+
+        flags = {**settings.MVP_CONFIG, "checkpoint_key": "synthetic-checkpoint-key-for-s12-restore",
+                 "recovery_hold": True}
+        drive = Mock()
+        drive.verified_copy.return_value = True
+        drive.managed_copy_absent.return_value = True
+        queue = Mock()
+        queue.llen.return_value = 0
+
+        with TemporaryDirectory() as root, self.settings(MVP_PRIVATE_ROOT=Path(root), MVP_CONFIG=flags):
+            snapshots = Path(root, "snapshots")
+            snapshots.mkdir()
+            (snapshots / f"{revision['snapshot_ref']}.pdf").write_bytes(body)
+            cp12 = operations.checkpoint(12)
+            self.assertTrue(operations.verify_checkpoint(cp12))
+            res = recovery.prepare_restore(cp12, drive=drive, queue=queue)
+            self.assertGreaterEqual(res["restored_callbacks_revoked"], 1)
+            self.assertEqual(0, one("SELECT count(*) AS total FROM faheem_mvp.telegram_callbacks")["total"])
+            with self.assertRaises(Rejected):
+                telegram._consume_callback(9501, cb_token)
+
+        # Verify deploy/restore_backup.py archive safety checks (path traversal, symlink, checksum tamper).
+        repo_root = Path(__file__).resolve().parents[5]
+        spec = importlib.util.spec_from_file_location("restore_backup", repo_root / "deploy" / "restore_backup.py")
+        restore_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(restore_mod)
+
+        traversal = tarfile.TarInfo("../etc/passwd")
+        symlink = tarfile.TarInfo("snapshots/link.pdf")
+        symlink.type = tarfile.SYMTYPE
+        with self.assertRaises(ValueError):
+            restore_mod.safe_members([traversal])
+        with self.assertRaises(ValueError):
+            restore_mod.safe_members([symlink])
+
+        with TemporaryDirectory() as tmp:
+            snap = Path(tmp, "snap")
+            snap.mkdir()
+            (snap / "core.dump.age").write_bytes(b"tampered-dump")
+            (snap / "artifacts.tar.gz.age").write_bytes(b"artifacts")
+            manifest = Path(tmp, "SHA256SUMS")
+            manifest.write_text(f"{'0' * 64}  core.dump.age\n{digest(b'artifacts')}  artifacts.tar.gz.age\n", encoding="ascii")
+            with self.assertRaises(ValueError):
+                restore_mod.stage_archives(snap, manifest, Path(tmp))
+
+    def test_s13_full_traceability_register_crosswalk_and_pilot_s1_to_s9_cycle(self):
+        import csv
+
+        repo_root = Path(__file__).resolve().parents[5]
+        with (repo_root / "sprints" / "traceability.csv").open(encoding="utf-8", newline="") as handle:
+            reqs = list(csv.DictReader(handle))
+        self.assertEqual(255, len(reqs))
+        self.assertEqual(89, sum(1 for row in reqs if row["source_acceptance_case"].startswith("AT-FR-")))
+        for row in reqs:
+            self.assertTrue(row["requirement_id"])
+            self.assertIn(row["primary_sprint"], {f"S{i:02d}" for i in range(1, 14)})
+            self.assertTrue(row["feature"])
+            self.assertTrue(row["sprint_plan"])
+            self.assertTrue(row["acceptance_targets"])
+
+        with (repo_root / "sprints" / "historical-crosswalk.csv").open(encoding="utf-8", newline="") as handle:
+            hist = list(csv.DictReader(handle))
+        self.assertEqual(85, len(hist))
+        for row in hist:
+            self.assertIn(row["sprint"], {f"S{i:02d}" for i in range(1, 14)})
+            self.assertTrue(row["disposition"])
+
+        self.seed()
+        self.observe("s13-pilot-init", 1)
+        job1 = self.prepare()
+        self.assertEqual("published", self.finish(job1, [self.row(1, 68), self.row(2, 91)]))
+        expected1 = {
+            "scope_id": self.scope, "publication_version": 1, "accepted_source_digest": digest("s13-pilot-init"),
+            "evidence_ref": "s13-pilot-s1", "job": job1["id"], "job_state": "published", "dispositions": {"applied": 2},
+            "grades": [
+                {"exam_number": "1", "final_mark": 68, "missing_reason": None, "source_digest": digest("s13-pilot-init")},
+                {"exam_number": "2", "final_mark": 91, "missing_reason": None, "source_digest": digest("s13-pilot-init")},
+            ],
+        }
+        self.assertTrue(pilot.verify_publication(expected1)["matched"])
+        self.observe("s13-pilot-blocked", 2)
+        job_blocked = self.prepare()
+        self.assertEqual("blocked", self.finish(job_blocked, [self.row(1, 100)], context=False))
+        self.assertTrue(pilot.verify_publication(expected1)["matched"])

@@ -11,23 +11,23 @@ from cryptography.fernet import InvalidToken
 from django.db import DatabaseError, transaction
 from django.utils.timezone import now
 
-from .drive import DriveError, GoogleDrive, change_availability, check_placement, reconsider_missing
-from .parser_scope import approved_profile, verified_context
+from .drive import DriveError, GoogleDrive, change_availability, check_placement, missing_availability, reconsider_missing
+from .parser_scope import approved_profile, profile_digest, verified_context
 from .publication import emit, manifest_matches, publish_marks, source_priority
 from .service_auth import request_json
 from .storage import ensure_marks_copy
-from .support import Rejected, config, digest, encoded, execute, insert, one, private_path, query, recovery_held, store_private, seal, unseal
+from .support import Rejected, config, digest, encoded, execute, insert, json_value, one, private_path, query, recovery_held, store_private, seal, unseal
 
 
 LOG = logging.getLogger(__name__)
-_ACTIVE = {"queued", "running", "waiting_source"}
+_ACTIVE = {"queued", "running", "waiting_source", "extracting"}
 IMPORT_AGING_LIMIT = timedelta(minutes=15)
 
 
 def official_work_pending():
     return config("official_ingestion") and bool(one("""
         SELECT 1 FROM faheem_mvp.processing_jobs
-        WHERE state='running' OR (state IN ('queued','waiting_source')
+        WHERE state='running' OR (state IN ('queued','waiting_source','extracting')
             AND (next_attempt_at IS NULL OR next_attempt_at<=statement_timestamp()))
         LIMIT 1
     """))
@@ -75,7 +75,11 @@ def _reserve(job_id):
     job = one("SELECT * FROM faheem_mvp.processing_jobs WHERE id=%s FOR UPDATE", (job_id,))
     if not job or job["state"] not in _ACTIVE or _delayed(job):
         return None
-    if job["state"] != "queued":
+    attempt_row = one("SELECT remote_accepted_at FROM faheem_mvp.processing_attempts WHERE job_id=%s AND attempt=%s",
+                      (job_id, job["attempt"]))
+    resumed_extracting = (job["state"] == "extracting" and job["lease_until"] is None
+                          and attempt_row is not None and attempt_row["remote_accepted_at"] is not None)
+    if job["state"] != "queued" and not resumed_extracting:
         execute("""
             UPDATE faheem_mvp.processing_attempts SET state='interrupted',reason='LEASE_EXPIRED',terminal_at=now()
             WHERE job_id=%s AND attempt=%s AND terminal_at IS NULL
@@ -83,12 +87,25 @@ def _reserve(job_id):
         job["attempt"] += 1
         insert("processing_attempts", {"job_id": job_id, "attempt": job["attempt"], "state": "running"})
     execute("""
-        UPDATE faheem_mvp.processing_jobs SET attempt=%s,state='running',sequence=1,
+        UPDATE faheem_mvp.processing_jobs SET attempt=%s,state='running',sequence=GREATEST(sequence,1),
         lease_until=now()+interval '180 seconds',next_attempt_at=NULL,updated_at=now() WHERE id=%s
     """, (job["attempt"], job_id))
-    execute("UPDATE faheem_mvp.processing_attempts SET last_sequence=1,state='running',started_at=now() WHERE job_id=%s AND attempt=%s",
-            (job_id, job["attempt"]))
+    execute("""
+        UPDATE faheem_mvp.processing_attempts
+        SET last_sequence=GREATEST(last_sequence,1),state='running',started_at=COALESCE(started_at,now())
+        WHERE job_id=%s AND attempt=%s
+    """, (job_id, job["attempt"]))
     return job
+
+
+@transaction.atomic
+def _yield_extract(job, *, delay_seconds=2):
+    """Release the worker cleanly while awaiting Q197 asynchronous extraction completion."""
+    execute("""
+        UPDATE faheem_mvp.processing_jobs SET state='extracting',lease_until=NULL,
+            next_attempt_at=%s,updated_at=now()
+        WHERE id=%s AND state='running' AND attempt=%s
+    """, (now() + timedelta(seconds=delay_seconds), job["id"], job["attempt"]))
 
 
 @transaction.atomic
@@ -120,12 +137,18 @@ def artifact_path(job, attempt, checksum):
 
 
 @transaction.atomic
-def accept_artifact(job, source_checksum, body):
+def accept_artifact(job, source_checksum, body, *, expected_profile_digest=None, expected_correlation=None):
     if len(body) > config("pdf_limit"):
         raise ValueError("MANIFEST_LIMIT_EXCEEDED")
     manifest = json.loads(body)
     if not manifest_matches(job, manifest) or manifest.get("pdf_digest") != source_checksum:
         raise ValueError("MANIFEST_SOURCE_MISMATCH")
+    if (expected_profile_digest is not None and manifest.get("profile_digest") is not None
+            and not hmac.compare_digest(str(manifest["profile_digest"]), expected_profile_digest)):
+        raise ValueError("MANIFEST_PROFILE_MISMATCH")
+    if (expected_correlation is not None and manifest.get("correlation_id") is not None
+            and manifest["correlation_id"] != expected_correlation):
+        raise ValueError("MANIFEST_CORRELATION_MISMATCH")
     checksum = digest(body)
     current = one("SELECT attempt FROM faheem_mvp.processing_jobs WHERE id=%s FOR UPDATE", (job["id"],))
     attempt = one("SELECT terminal_at FROM faheem_mvp.processing_attempts WHERE job_id=%s AND attempt=%s", (job["id"], job["attempt"]))
@@ -180,12 +203,12 @@ def _eligible(drive, file, observation):
         return False
     data = drive.metadata(file["provider_id"])
     if not data:
-        change_availability(file, "unavailable")
+        change_availability(file, missing_availability(drive, file["provider_id"]))
         return False
     if (data.get("trashed") or data.get("mimeType") != "application/pdf"
             or (root["provider_drive_id"] and data.get("driveId") != root["provider_drive_id"])
             or not check_placement(drive, file["root_id"], data)):
-        reconsider_missing(drive, root, file)
+        reconsider_missing(drive, root, file, metadata=data)
         return False
     return str(observation["provider_version"]) == str(data.get("version"))
 
@@ -202,11 +225,12 @@ def _progress(job, sequence):
 
 
 @transaction.atomic
-def _finish_attempt(job, reason, *, state="blocked"):
+def _finish_attempt(job, reason, *, state="blocked", summary=None):
     if execute("""
-        UPDATE faheem_mvp.processing_jobs SET state=%s,reason=%s,lease_until=NULL,next_attempt_at=NULL,updated_at=now()
+        UPDATE faheem_mvp.processing_jobs SET state=%s,reason=%s,summary=COALESCE(%s,summary),
+            lease_until=NULL,next_attempt_at=NULL,updated_at=now()
         WHERE id=%s AND state='running' AND attempt=%s
-    """, (state, reason, job["id"], job["attempt"])):
+    """, (state, reason, json_value(summary) if isinstance(summary, dict) else None, job["id"], job["attempt"])):
         execute("""
             UPDATE faheem_mvp.processing_attempts SET state=%s,reason=%s,terminal_at=now()
             WHERE job_id=%s AND attempt=%s AND terminal_at IS NULL
@@ -218,7 +242,7 @@ def _finish_attempt(job, reason, *, state="blocked"):
 
 def _known_candidates_unchanged(drive, job, selected_file):
     competitors = query("""
-        SELECT f.provider_id,f.availability,o.provider_version FROM faheem_mvp.drive_files f
+        SELECT f.id,f.scope_id,f.provider_id,f.availability,o.provider_version FROM faheem_mvp.drive_files f
         JOIN faheem_mvp.faculty_roots root ON root.id=f.root_id AND root.active
         JOIN LATERAL (SELECT provider_version FROM faheem_mvp.source_metadata_observations WHERE file_id=f.id
                       ORDER BY provider_version DESC LIMIT 1) o ON true
@@ -226,11 +250,119 @@ def _known_candidates_unchanged(drive, job, selected_file):
     """, (job["scope_id"], selected_file))
     for competitor in competitors:
         metadata = drive.metadata(competitor["provider_id"])
-        if not metadata and competitor["availability"] == "unavailable":
+        if not metadata:
+            state = missing_availability(drive, competitor["provider_id"])
+            if state == "deleted":
+                change_availability(competitor, "deleted")
+                continue
+            if competitor["availability"] == "unavailable":
+                continue
+            change_availability(competitor, "unavailable")
+            return False
+        if metadata.get("trashed"):
+            change_availability(competitor, "deleted")
             continue
-        if not metadata or str(metadata.get("version")) != str(competitor["provider_version"]):
+        if competitor["availability"] == "unavailable" or str(metadata.get("version")) != str(competitor["provider_version"]):
             return False
     return True
+
+
+def _remote_extract(job, revision, profile, expected_profile_digest, pdf):
+    attempt_row = one("SELECT * FROM faheem_mvp.processing_attempts WHERE job_id=%s AND attempt=%s",
+                      (job["id"], job["attempt"]))
+    corr = (attempt_row["correlation_id"] if attempt_row and attempt_row["correlation_id"]
+            else f"{job['id']}:{job['attempt']}:{revision['digest'][:16]}")
+
+    def valid(data):
+        return (isinstance(data, dict) and data.get("schema_version") == "1.0"
+                and data.get("job_id") == job["id"] and data.get("attempt") == job["attempt"]
+                and data.get("correlation_id") == corr
+                and data.get("status") in {"accepted", "running", "completed", "failed"})
+
+    if not attempt_row or attempt_row["remote_accepted_at"] is None:
+        response = request_json(
+            config("ingestion_url"), "/v1/extract/jobs", config("ingestion_token"),
+            {"schema_version": "1.0", "job_id": job["id"], "attempt": job["attempt"], "correlation_id": corr,
+             "revision_id": revision["id"], "profile_id": job["parser_profile_id"],
+             "profile_digest": expected_profile_digest, "profile": profile,
+             "pdf_digest": revision["digest"], "pdf": base64.b64encode(pdf).decode("ascii")},
+            timeout=httpx.Timeout(20, connect=3),
+        )
+        if response.status_code in (400, 413, 422):
+            return "blocked", "EXTRACTION_INPUT_INVALID", corr
+        if response.status_code == 409:
+            return "blocked", "EXTRACTION_JOB_CONFLICT", corr
+        response.raise_for_status()
+        try:
+            data = response.json()
+        except ValueError:
+            return "blocked", "EXTRACTION_RESPONSE_UNVERIFIED", corr
+        if not valid(data):
+            return "blocked", "EXTRACTION_RESPONSE_UNVERIFIED", corr
+        execute("""
+            UPDATE faheem_mvp.processing_attempts SET correlation_id=%s,remote_accepted_at=now()
+            WHERE job_id=%s AND attempt=%s
+        """, (corr, job["id"], job["attempt"]))
+        if data["status"] in {"accepted", "running"}:
+            return "yield", None, corr
+    else:
+        response = request_json(
+            config("ingestion_url"), "/v1/extract/status", config("ingestion_token"),
+            {"schema_version": "1.0", "job_id": job["id"], "attempt": job["attempt"], "correlation_id": corr},
+            timeout=httpx.Timeout(10, connect=3),
+        )
+        if response.status_code == 404:
+            execute("""
+                UPDATE faheem_mvp.processing_attempts SET remote_accepted_at=NULL,correlation_id=NULL
+                WHERE job_id=%s AND attempt=%s
+            """, (job["id"], job["attempt"]))
+            return "retry", "EXTRACTION_STATUS_LOST", corr
+        if response.status_code == 409:
+            return "blocked", "EXTRACTION_JOB_CONFLICT", corr
+        if response.status_code in (400, 422):
+            return "blocked", "EXTRACTION_INPUT_INVALID", corr
+        response.raise_for_status()
+        try:
+            data = response.json()
+        except ValueError:
+            return "blocked", "EXTRACTION_RESPONSE_UNVERIFIED", corr
+        if not valid(data):
+            return "blocked", "EXTRACTION_RESPONSE_UNVERIFIED", corr
+
+    if data["status"] in {"accepted", "running"}:
+        return "yield", None, corr
+    if data["status"] == "failed":
+        code = data.get("error_code") if isinstance(data.get("error_code"), str) else "EXTRACTION_INPUT_INVALID"
+        summary = data.get("document_summary") if isinstance(data.get("document_summary"), dict) else None
+        return "blocked", (code, summary), corr
+
+    ref, expected_digest = data.get("artifact_ref"), data.get("artifact_digest")
+    if (not isinstance(ref, str) or not 1 <= len(ref) <= 128
+            or not isinstance(expected_digest, str) or len(expected_digest) != 64):
+        return "blocked", "EXTRACTION_RESPONSE_UNVERIFIED", corr
+    execute("""
+        UPDATE faheem_mvp.processing_attempts SET remote_artifact_ref=%s,remote_artifact_digest=%s
+        WHERE job_id=%s AND attempt=%s
+    """, (ref, expected_digest, job["id"], job["attempt"]))
+    artifact_response = request_json(
+        config("ingestion_url"), "/v1/extract/artifact", config("ingestion_token"),
+        {"schema_version": "1.0", "job_id": job["id"], "attempt": job["attempt"], "correlation_id": corr,
+         "artifact_ref": ref, "artifact_digest": expected_digest},
+        timeout=httpx.Timeout(15, connect=3),
+    )
+    if artifact_response.status_code in (404, 409):
+        execute("""
+            UPDATE faheem_mvp.processing_attempts
+            SET remote_accepted_at=NULL,remote_artifact_ref=NULL,remote_artifact_digest=NULL
+            WHERE job_id=%s AND attempt=%s
+        """, (job["id"], job["attempt"]))
+        return "retry", "EXTRACTION_ARTIFACT_UNAVAILABLE", corr
+    if artifact_response.status_code in (400, 422):
+        return "blocked", "EXTRACTION_INPUT_INVALID", corr
+    artifact_response.raise_for_status()
+    if not hmac.compare_digest(expected_digest, digest(artifact_response.content)):
+        return "blocked", "MANIFEST_UNVERIFIED", corr
+    return "ready", artifact_response.content, corr
 
 
 def _extract(job, drive):
@@ -259,25 +391,32 @@ def _extract(job, drive):
     if restore_snapshot:
         store_private(path, pdf)
         execute("UPDATE faheem_mvp.source_revisions SET snapshot_deleted_at=NULL WHERE id=%s", (revision["id"],))
-    _progress(job, 2)
     body = _reusable_artifact(job, revision["digest"])
+    expected_profile_digest = profile_digest(profile)
+    expected_correlation = None
     if body is None:
         try:
-            response = request_json(config("ingestion_url"), "/v1/extract", config("ingestion_token"),
-                {"schema_version": "1.0", "job_id": job["id"], "attempt": job["attempt"],
-                 "revision_id": revision["id"], "profile_id": job["parser_profile_id"], "profile": profile,
-                 "pdf_digest": revision["digest"], "pdf": base64.b64encode(pdf).decode("ascii")},
-                timeout=httpx.Timeout(75, connect=3))
+            outcome, payload, expected_correlation = _remote_extract(job, revision, profile, expected_profile_digest, pdf)
         except ValueError:
             return _finish_attempt(job, "EXTRACTION_RESPONSE_UNVERIFIED")
-        if response.status_code in (400, 413, 422):
-            return _finish_attempt(job, "EXTRACTION_INPUT_INVALID")
-        response.raise_for_status()
-        body = response.content
+        if outcome == "yield":
+            _yield_extract(job)
+            return None
+        if outcome == "retry":
+            return payload
+        if outcome == "blocked":
+            if isinstance(payload, tuple):
+                return _finish_attempt(job, payload[0], summary=payload[1])
+            return _finish_attempt(job, payload)
+        body = payload
     try:
-        manifest, checksum = accept_artifact(job, revision["digest"], body)
+        manifest, checksum = accept_artifact(
+            job, revision["digest"], body,
+            expected_profile_digest=expected_profile_digest, expected_correlation=expected_correlation,
+        )
     except ValueError:
         return _finish_attempt(job, "MANIFEST_UNVERIFIED")
+    _progress(job, 2)
     _progress(job, 3)
     try:
         context_valid = verified_context(job, manifest)

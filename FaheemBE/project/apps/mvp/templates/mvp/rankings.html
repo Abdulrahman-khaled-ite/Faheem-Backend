@@ -80,7 +80,7 @@
             <thead><tr><th scope="col">المرتبة</th><th scope="col">الرمز</th><th scope="col">{% if scope == 'course' %}العلامة{% else %}المعدل{% endif %}</th></tr></thead>
             <tbody>
                 {% for row in board.items %}
-                    <tr><td><bdi>{{ row.position }}</bdi></td><td><bdi>{{ row.participant }}</bdi></td><td><strong><bdi>{{ row.score }}</bdi></strong></td></tr>
+                    <tr><td><bdi>{{ row.position }}</bdi></td><td><bdi>{{ row.participant }}</bdi></td><td><strong><bdi>{{ row.score }}{% if scope != 'course' %}%{% endif %}</bdi></strong></td></tr>
                 {% endfor %}
             </tbody>
         </table>

@@ -50,7 +50,7 @@
         {% for tip in tips %}
             <article>
                 <h3>{{ tip.title }}</h3>
-                <small>مساهمة طلابية · <bdi>{{ tip.academic_year }}</bdi></small>
+                <small>مساهمة طلابية{% if tip.academic_year %} · <bdi>{{ tip.academic_year }}</bdi>{% endif %}</small>
                 <p>{{ tip.body|linebreaksbr }}</p>
             </article>
         {% endfor %}

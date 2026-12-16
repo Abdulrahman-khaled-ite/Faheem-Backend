@@ -49,6 +49,370 @@ def _distinct(rows, key):
     return len(rows) == len({row[key] for row in rows})
 
 
+_MAX_REVIEW_ITEMS = 100
+
+
+def preview_catalogue(payload, fingerprint):
+    """Validate and preview a Faculty curriculum/catalogue import without mutating the database."""
+    data = validated(Catalogue, payload)
+    require(_distinct(data["calendar"], "start_year") and _distinct(data["courses"], "code")
+            and _distinct(data["departments"], "code"), 422)
+    existing_years = {row["start_year"]: row["id"] for row in query(
+        "SELECT id,start_year FROM faheem_mvp.academic_years"
+    )}
+    existing_sessions = {
+        (row["academic_year_id"], row["official_order"]): (row["id"], row["label"])
+        for row in query("SELECT id,academic_year_id,official_order,label FROM faheem_mvp.exam_sessions")
+    }
+    existing_departments = {row["code"] for row in query("SELECT code FROM faheem_mvp.departments")}
+    known_departments = existing_departments | {dept["code"] for dept in data["departments"]}
+    existing_courses = {row["code"]: (row["id"], row["original_study_year_id"]) for row in query(
+        "SELECT id,code,original_study_year_id FROM faheem_mvp.courses"
+    )}
+    existing_curriculum = {(row["course_id"], row["department_code"]): row["semester"] for row in query(
+        "SELECT course_id,department_code,semester FROM faheem_mvp.curriculum_courses"
+    )}
+    existing_scopes = {(row["course_id"], row["academic_year_id"], row["exam_session_id"]) for row in query(
+        "SELECT course_id,academic_year_id,exam_session_id FROM faheem_mvp.publication_scopes"
+    )}
+
+    review_items = []
+    valid_years = set(existing_years)
+    valid_sessions = set()
+    for year_id, order in existing_sessions:
+        for start, y_id in existing_years.items():
+            if y_id == year_id:
+                valid_sessions.add((start, order))
+
+    rejected = 0
+    unmatched = 0
+    for year in data["calendar"]:
+        start = year["start_year"]
+        if not _distinct(year["sessions"], "order"):
+            rejected += 1
+            review_items.append({"ref": f"calendar:{start}", "reason": "SESSION_MAPPING_CONFLICT"})
+            continue
+        year_id = existing_years.get(start)
+        year_ok = True
+        for session in year["sessions"]:
+            order = session["order"]
+            stored_session = existing_sessions.get((year_id, order)) if year_id is not None else None
+            if stored_session is not None and stored_session[1] != session["name"]:
+                rejected += 1
+                year_ok = False
+                review_items.append({"ref": f"calendar:{start}/session:{order}", "reason": "SESSION_MAPPING_CONFLICT"})
+            else:
+                valid_sessions.add((start, order))
+        if year_ok:
+            valid_years.add(start)
+
+    accepted = 0
+    new_courses = 0
+    scopes_to_add = 0
+    for index, course in enumerate(data["courses"], start=1):
+        code = course["code"]
+        ref = f"course:{index}:{code}"
+        stored = existing_courses.get(code)
+        if stored is not None and stored[1] != course["study_year"]:
+            rejected += 1
+            review_items.append({"ref": ref, "reason": "ORIGINAL_STUDY_YEAR_CHANGED"})
+            continue
+        course_id = stored[0] if stored is not None else None
+        dept_issue = None
+        for department in course["departments"]:
+            if department not in known_departments:
+                dept_issue = ("unmatched", "CURRICULUM_DEPARTMENT_UNKNOWN")
+                break
+            if course_id is not None:
+                prev_sem = existing_curriculum.get((course_id, department))
+                if prev_sem is not None and prev_sem != course["semester"]:
+                    dept_issue = ("rejected", "CURRICULUM_SEMESTER_CONFLICT")
+                    break
+        if dept_issue:
+            if dept_issue[0] == "unmatched":
+                unmatched += 1
+            else:
+                rejected += 1
+            review_items.append({"ref": ref, "reason": dept_issue[1]})
+            continue
+
+        offering_issue = None
+        planned_scopes = set()
+        for offering in course["offerings"]:
+            year = offering["year"]
+            if year not in valid_years:
+                offering_issue = "OFFERING_YEAR_UNAPPROVED"
+                break
+            for order in offering["sessions"]:
+                if (year, order) not in valid_sessions:
+                    offering_issue = "OFFERING_SESSION_UNAPPROVED"
+                    break
+                planned_scopes.add((year, order))
+            if offering_issue:
+                break
+        if offering_issue:
+            unmatched += 1
+            review_items.append({"ref": ref, "reason": offering_issue})
+            continue
+
+        accepted += 1
+        if course_id is None:
+            new_courses += 1
+            scopes_to_add += len(planned_scopes)
+        else:
+            for year, order in planned_scopes:
+                year_id = existing_years.get(year)
+                session_entry = existing_sessions.get((year_id, order)) if year_id is not None else None
+                if session_entry is None or (course_id, year_id, session_entry[0]) not in existing_scopes:
+                    scopes_to_add += 1
+
+    return {
+        "dry_run": True,
+        "checksum": fingerprint,
+        "authority_ref": data["authority_ref"],
+        "effective_periods": sorted(year["start_year"] for year in data["calendar"]),
+        "submitted": len(data["courses"]),
+        "accepted": accepted,
+        "new_courses": new_courses,
+        "scopes_to_add": scopes_to_add,
+        "rejected": rejected,
+        "unmatched": unmatched,
+        "ready": rejected == 0 and unmatched == 0,
+        "review_items": review_items[:_MAX_REVIEW_ITEMS],
+    }
+
+
+def preview_roster(payload, fingerprint):
+    """Validate and preview an annual Faculty roster import with row-safe references."""
+    data = validated(Roster, payload)
+    year = one("SELECT id FROM faheem_mvp.academic_years WHERE start_year=%s", (data["start_year"],))
+    submitted = len(data["students"])
+    if not year:
+        return {
+            "dry_run": True,
+            "checksum": fingerprint,
+            "source_ref": data["source_ref"],
+            "effective_period": data["start_year"],
+            "submitted": submitted,
+            "accepted": 0,
+            "new_identities": 0,
+            "department_assignments": 0,
+            "rejected": 0,
+            "unmatched": submitted,
+            "ready": False,
+            "review_items": [{"ref": "year", "reason": "ROSTER_YEAR_UNAPPROVED"}],
+        }
+
+    departments = {row["code"] for row in query("SELECT code FROM faheem_mvp.departments")}
+    univ_ids = [student["university_id"] for student in data["students"]]
+    existing_records = {
+        row["university_id"]: row
+        for row in query(
+            "SELECT id,university_id,normalized_name,provenance,replaced_by,department_code "
+            "FROM faheem_mvp.academic_records WHERE university_id=ANY(%s::varchar[])",
+            (univ_ids,),
+        )
+    }
+    retired_exams = {
+        row["exam_number"]
+        for row in query(
+            "SELECT exam_number FROM faheem_mvp.retired_yearly_exam_identities WHERE academic_year_id=%s",
+            (year["id"],),
+        )
+    }
+    year_identities = query(
+        "SELECT exam_number,academic_record_id FROM faheem_mvp.yearly_exam_identities WHERE academic_year_id=%s",
+        (year["id"],),
+    )
+    exam_to_record = {row["exam_number"]: row["academic_record_id"] for row in year_identities}
+    record_to_exam = {row["academic_record_id"]: row["exam_number"] for row in year_identities}
+
+    seen_univ_ids = set()
+    seen_exams = set()
+    accepted = 0
+    new_identities = 0
+    department_assignments = 0
+    rejected = 0
+    unmatched = 0
+    review_items = []
+
+    for index, student in enumerate(data["students"], start=1):
+        ref = f"row:{index}"
+        univ_id = student["university_id"]
+        exam_num = student["exam_number"]
+        if univ_id in seen_univ_ids or exam_num in seen_exams:
+            rejected += 1
+            review_items.append({"ref": ref, "reason": "ROSTER_DUPLICATE_IN_INPUT"})
+            continue
+        seen_univ_ids.add(univ_id)
+        seen_exams.add(exam_num)
+
+        name = arabic_key(student["official_name"])
+        record = existing_records.get(univ_id)
+        if record and (record["normalized_name"] != name or record["provenance"] != "faculty"
+                       or record["replaced_by"] is not None):
+            rejected += 1
+            review_items.append({"ref": ref, "reason": "ROSTER_IDENTITY_REVIEW_REQUIRED"})
+            continue
+
+        department = student.get("department_code")
+        if department is not None and (not record or record["department_code"] is None):
+            if department not in departments:
+                unmatched += 1
+                review_items.append({"ref": ref, "reason": "ROSTER_DEPARTMENT_UNKNOWN"})
+                continue
+
+        if exam_num in retired_exams:
+            rejected += 1
+            review_items.append({"ref": ref, "reason": "RETIRED_ANNUAL_NUMBER_REQUIRES_REVIEW"})
+            continue
+
+        record_id = record["id"] if record else None
+        existing_holder = exam_to_record.get(exam_num)
+        if existing_holder is not None:
+            if record_id is None or existing_holder != record_id:
+                rejected += 1
+                review_items.append({"ref": ref, "reason": "ANNUAL_NUMBER_CONFLICT"})
+                continue
+        elif record_id is not None and record_id in record_to_exam:
+            rejected += 1
+            review_items.append({"ref": ref, "reason": "ROSTER_RECORD_ANNUAL_NUMBER_CONFLICT"})
+            continue
+        else:
+            new_identities += 1
+
+        if record and record["department_code"] is None and department is not None:
+            department_assignments += 1
+        accepted += 1
+
+    return {
+        "dry_run": True,
+        "checksum": fingerprint,
+        "source_ref": data["source_ref"],
+        "effective_period": data["start_year"],
+        "submitted": submitted,
+        "accepted": accepted,
+        "new_identities": new_identities,
+        "department_assignments": department_assignments,
+        "rejected": rejected,
+        "unmatched": unmatched,
+        "ready": rejected == 0 and unmatched == 0,
+        "review_items": review_items[:_MAX_REVIEW_ITEMS],
+    }
+
+
+def preview_enrollments(payload, fingerprint):
+    """Validate and preview assessment enrollment imports without mutating the database."""
+    data = validated(EnrollmentDocument, payload)
+    require(_distinct(data["assessments"], "scope_id"), 422)
+    evidence = data["source_ref"]
+    total_submitted = 0
+    total_accepted = 0
+    total_add = 0
+    total_remove = 0
+    total_rejected = 0
+    total_unmatched = 0
+    replayed_unchanged = 0
+    effective_periods = set()
+    review_items = []
+
+    for item in sorted(data["assessments"], key=lambda entry: entry["scope_id"]):
+        scope_id = item["scope_id"]
+        exam_numbers = item["exam_numbers"]
+        version = item.get("snapshot_version")
+        total_submitted += len(exam_numbers)
+
+        scope = one("SELECT academic_year_id FROM faheem_mvp.publication_scopes WHERE id=%s", (scope_id,))
+        if not scope:
+            total_rejected += len(exam_numbers) or 1
+            review_items.append({"ref": f"scope:{scope_id}", "reason": "ENROLLMENT_SCOPE_MISSING"})
+            continue
+
+        effective_periods.add(scope["academic_year_id"])
+        if len(set(exam_numbers)) != len(exam_numbers):
+            total_rejected += len(exam_numbers) - len(set(exam_numbers))
+            review_items.append({"ref": f"scope:{scope_id}", "reason": "ENROLLMENT_DUPLICATE_EXAM_NUMBER"})
+            continue
+
+        latest = one(
+            "SELECT version FROM faheem_mvp.assessment_enrollment_snapshots WHERE scope_id=%s ORDER BY version DESC LIMIT 1",
+            (scope_id,),
+        )
+        if version is None:
+            if not exam_numbers:
+                total_rejected += 1
+                review_items.append({"ref": f"scope:{scope_id}", "reason": "ENROLLMENT_SCOPE_EMPTY"})
+                continue
+            if latest:
+                total_rejected += len(exam_numbers)
+                review_items.append({"ref": f"scope:{scope_id}", "reason": "ENROLLMENT_SNAPSHOT_REQUIRED"})
+                continue
+        else:
+            if not EVIDENCE.fullmatch(evidence):
+                total_rejected += len(exam_numbers) or 1
+                review_items.append({"ref": f"scope:{scope_id}", "reason": "ENROLLMENT_SNAPSHOT_EVIDENCE_REQUIRED"})
+                continue
+            snap_fp = digest(encoded([evidence, sorted(exam_numbers)]))
+            if latest and version <= latest["version"]:
+                previous = one(
+                    "SELECT snapshot_digest FROM faheem_mvp.assessment_enrollment_snapshots "
+                    "WHERE scope_id=%s AND version=%s",
+                    (scope_id, version),
+                )
+                if not previous or previous["snapshot_digest"] != snap_fp:
+                    total_rejected += len(exam_numbers) or 1
+                    review_items.append({"ref": f"scope:{scope_id}", "reason": "ENROLLMENT_SNAPSHOT_CONFLICT"})
+                else:
+                    replayed_unchanged += 1
+                    total_accepted += len(exam_numbers)
+                continue
+            expected_ver = latest["version"] + 1 if latest else 1
+            if version != expected_ver:
+                total_rejected += len(exam_numbers) or 1
+                review_items.append({"ref": f"scope:{scope_id}", "reason": "ENROLLMENT_SNAPSHOT_VERSION_GAP"})
+                continue
+
+        records = query("""
+            SELECT i.academic_record_id FROM faheem_mvp.yearly_exam_identities i
+            JOIN faheem_mvp.academic_records r ON r.id=i.academic_record_id
+            WHERE i.academic_year_id=%s AND i.exam_number=ANY(%s::text[]) AND r.provenance='faculty' AND r.replaced_by IS NULL
+        """, (scope["academic_year_id"], exam_numbers)) if exam_numbers else []
+        resolved_ids = {row["academic_record_id"] for row in records}
+        missing_count = len(exam_numbers) - len(resolved_ids)
+        if missing_count:
+            total_unmatched += missing_count
+            review_items.append({
+                "ref": f"scope:{scope_id}",
+                "reason": "ENROLLMENT_IDENTITY_UNVERIFIED",
+                "unmatched_count": missing_count,
+            })
+
+        total_accepted += len(resolved_ids)
+        current_ids = {
+            row["academic_record_id"]
+            for row in query("SELECT academic_record_id FROM faheem_mvp.assessment_enrollments WHERE scope_id=%s", (scope_id,))
+        }
+        total_add += len(resolved_ids - current_ids)
+        if version is not None:
+            total_remove += len(current_ids - resolved_ids)
+
+    return {
+        "dry_run": True,
+        "checksum": fingerprint,
+        "source_ref": evidence,
+        "effective_periods": sorted(effective_periods),
+        "submitted": total_submitted,
+        "accepted": total_accepted,
+        "would_add": total_add,
+        "would_remove": total_remove,
+        "replayed_unchanged": replayed_unchanged,
+        "rejected": total_rejected,
+        "unmatched": total_unmatched,
+        "ready": total_rejected == 0 and total_unmatched == 0,
+        "review_items": review_items[:_MAX_REVIEW_ITEMS],
+    }
+
+
 def _schedule_evaluation(records, event_type, effect_key):
     ordered = sorted(records)
     invalidate_records(ordered)
@@ -130,6 +494,7 @@ class Student(s.Serializer):
 class Roster(s.Serializer):
     start_year = s.IntegerField(min_value=1900, max_value=2200)
     source_ref = s.CharField(max_length=150)
+    evidence_origin = s.RegexField(r"\A[0-9a-f]{64}\Z", required=False)
     students = Student(many=True, min_length=1, max_length=20_000)
 
 
@@ -207,6 +572,7 @@ def import_enrollments(payload, fingerprint):
 @transaction.atomic
 def import_roster(payload, fingerprint):
     data = validated(Roster, payload)
+    origin = data.get("evidence_origin") or fingerprint
     year = one("SELECT id FROM faheem_mvp.academic_years WHERE start_year=%s FOR UPDATE", (data["start_year"],))
     require(year and _distinct(data["students"], "university_id") and _distinct(data["students"], "exam_number"), 422)
     requested = {student["department_code"] for student in data["students"] if student.get("department_code") is not None}
@@ -241,7 +607,8 @@ def import_roster(payload, fingerprint):
             continue
         added = insert("yearly_exam_identities", {
             "academic_year_id": key[0], "exam_number": key[1], "academic_record_id": record_id,
-            "evidence_ref": data["source_ref"], "verified_at": now(), "roster_name_key": name,
+            "evidence_ref": data["source_ref"], "evidence_origin": origin,
+            "verified_at": now(), "roster_name_key": name,
         }, ignore=True)
         require(added, 422, "ROSTER_RECORD_ANNUAL_NUMBER_CONFLICT")
         total += added
@@ -252,10 +619,19 @@ def import_roster(payload, fingerprint):
 
 @transaction.atomic
 def confirm_year_end(record, year, study_year, actor, evidence):
-    require(config("policy_activation") and 1 <= study_year <= 5, 503)
+    from .admin_access import allows
+
+    require(config("policy_activation"), 503)
+    require(allows(actor, "policy"), 403)
+    require(1 <= study_year <= 5 and EVIDENCE.fullmatch(evidence), 422)
     require(one("""
-        SELECT exam_number FROM faheem_mvp.yearly_exam_identities WHERE academic_record_id=%s AND academic_year_id=%s FOR UPDATE
+        SELECT i.exam_number FROM faheem_mvp.yearly_exam_identities i
+        JOIN faheem_mvp.academic_records r ON r.id=i.academic_record_id
+        WHERE i.academic_record_id=%s AND i.academic_year_id=%s AND r.provenance='faculty' AND r.replaced_by IS NULL
+        FOR UPDATE OF i
     """, (record, year)), 422)
+    require(one("SELECT 1 FROM faheem_mvp.exam_sessions WHERE academic_year_id=%s LIMIT 1", (year,)),
+            409, "YEAR_END_CALENDAR_INCOMPLETE")
     current = one("SELECT * FROM faheem_mvp.year_end_inputs WHERE academic_record_id=%s AND academic_year_id=%s", (record, year))
     if current and current["study_year_id"] == study_year and current["completeness_ref"] == evidence:
         return

@@ -26,13 +26,29 @@ def run_crashing_worker():
     drive.verified_copy.return_value = True
     emit = publication.emit
 
+    manifests = {}
+
     def extract(url, path, secret, payload, *, timeout):
         if fixture["after_commit"]:
             raise AssertionError("The recovered worker should reuse its verified extraction artifact.")
-        result = {key: payload[key] for key in ("schema_version", "job_id", "attempt", "profile_id", "revision_id", "pdf_digest")}
-        result.update(context_verified=True, page_context=[PublicationFixture.context],
-                      rows=[PublicationFixture.row(1, 89), PublicationFixture.row(2, None)])
-        return Mock(status_code=200, content=encoded(result).encode())
+        if path == "/v1/extract/jobs":
+            result = {key: payload[key] for key in (
+                "schema_version", "job_id", "attempt", "correlation_id", "profile_id", "profile_digest",
+                "revision_id", "pdf_digest",
+            )}
+            result.update(context_verified=True, page_context=[PublicationFixture.context],
+                          rows=[PublicationFixture.row(1, 89), PublicationFixture.row(2, None)])
+            raw = encoded(result).encode()
+            art_digest = digest(raw)
+            manifests[payload["correlation_id"]] = raw
+            return Mock(status_code=202, json=Mock(return_value={
+                "schema_version": "1.0", "job_id": payload["job_id"], "attempt": payload["attempt"],
+                "correlation_id": payload["correlation_id"], "status": "completed", "sequence": 3,
+                "artifact_ref": "crash-art-1", "artifact_digest": art_digest,
+            }))
+        if path == "/v1/extract/artifact":
+            return Mock(status_code=200, content=manifests[payload["correlation_id"]])
+        raise AssertionError(f"Unexpected endpoint {path}")
 
     def interrupt(event_type, *args, **kwargs):
         emit(event_type, *args, **kwargs)

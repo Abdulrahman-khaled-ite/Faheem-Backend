@@ -139,22 +139,91 @@ def _create_verified_account(phone, name, password_hash, evidence, *, telegram_i
     audit("student_registered", account, account)
     emit("AdministrativeNotificationRequired", f"registration:{account}", {"code": "STUDENT_REGISTERED"},
          now() + timedelta(minutes=config("alert_window_minutes")))
-    return _new_session(account)
+    return account, _new_session(account)
 
 
-def register(phone, name, password, token, proof, verifier=None):
-    phone = phone_number(phone)
-    require(TOKEN.fullmatch(token) and one("""
-        SELECT 1 FROM faheem_mvp.identity_challenges WHERE digest=%s AND kind='phone'
-        AND telegram_id IS NULL AND phone=%s AND consumed_at IS NULL AND expires_at>now()
-    """, (digest(token), phone)), 422)
-    require(_reserve_phone_proof(digest(token)), 429, "PHONE_PROOF_LIMIT_EXCEEDED")
-    password_hash = _registration_password(name, password)
+def _validate_candidate_choice(record_mode, candidate):
+    require(not (record_mode == "provisional" and candidate), 422)
+    if candidate:
+        record_mode = record_mode or "candidate"
+    require(record_mode in (None, "provisional", "candidate"), 422)
+    require(record_mode != "candidate" or (isinstance(candidate, str) and TOKEN.fullmatch(candidate)), 422)
+    return record_mode
+
+
+def _verify_challenge_proof(phone, token, proof, verifier=None):
+    token_digest = digest(token)
+    row = one("""
+        SELECT verified_evidence FROM faheem_mvp.identity_challenges
+        WHERE digest=%s AND kind='phone' AND telegram_id IS NULL AND phone=%s
+          AND consumed_at IS NULL AND expires_at>now()
+    """, (token_digest, phone))
+    require(row, 422)
+    if row["verified_evidence"]:
+        return row["verified_evidence"]
+    require(isinstance(proof, str) and 1 <= len(proof) <= 150 and proof.isprintable(), 422)
+    require(_reserve_phone_proof(token_digest), 429, "PHONE_PROOF_LIMIT_EXCEEDED")
     evidence = (verifier or ApprovedPhoneVerifier()).verify(phone, token, proof)
     require(isinstance(evidence, str) and EVIDENCE.fullmatch(evidence), 422)
+    execute("""
+        UPDATE faheem_mvp.identity_challenges SET verified_evidence=%s
+        WHERE digest=%s AND verified_evidence IS NULL AND consumed_at IS NULL
+    """, (evidence, token_digest))
+    return evidence
+
+
+def _insert_provisional_record(account, name):
+    require(config("academic_claims"), 503)
+    require(2 <= len(re.split("[ -]", name)) <= 10 and 3 <= len(name) <= 150
+            and all(char in " -" or char.isspace() or unicodedata.category(char)[0] in "LM" for char in name), 422)
+    record = insert("academic_records", {"official_name": name, "normalized_name": arabic_key(name),
+                                         "provenance": "user_submitted"}, returning="id")
+    insert("academic_account_links", {"account_id": account, "academic_record_id": record, "evidence_ref": "self-declaration"})
+    return record
+
+
+def _apply_activation_record(account, name, *, challenge_digest=None, record_mode=None, candidate=None):
+    if record_mode is None:
+        return None
+    if record_mode == "provisional":
+        record = _insert_provisional_record(account, name)
+        audit("provisional_record_linked", account, record)
+        return record
+    require(config("academic_claims") and config("claim_candidate_approval"), 503)
+    require(challenge_digest and isinstance(candidate, str) and TOKEN.fullmatch(candidate), 422)
+    hashed = digest(candidate)
+    row = one("""
+        SELECT record_id FROM faheem_mvp.claim_candidates
+        WHERE digest=%s AND challenge_digest=%s AND expires_at>now() AND consumed_at IS NULL FOR UPDATE
+    """, (hashed, challenge_digest))
+    require(row and _official_record(row["record_id"], lock=True), 422)
+    claim = _pending_claim(account, row["record_id"])
+    execute("UPDATE faheem_mvp.claim_candidates SET consumed_at=now(), account_id=%s WHERE digest=%s", (account, hashed))
+    audit("academic_candidate_claim_requested", account, claim)
+    return claim
+
+
+def register(phone, name, password, token, proof=None, verifier=None, *, record_mode=None, candidate=None):
+    phone = phone_number(phone)
+    require(TOKEN.fullmatch(token), 422)
+    record_mode = _validate_candidate_choice(record_mode, candidate)
+    password_hash = _registration_password(name, password)
+    evidence = _verify_challenge_proof(phone, token, proof, verifier=verifier)
+    token_digest = digest(token)
     with transaction.atomic():
-        _consume("phone", token, phone)
-        return _create_verified_account(phone, name, password_hash, evidence)
+        row = one("""
+            SELECT digest FROM faheem_mvp.identity_challenges
+            WHERE digest=%s AND kind='phone' AND telegram_id IS NULL AND phone=%s
+              AND consumed_at IS NULL AND expires_at>now() FOR UPDATE
+        """, (token_digest, phone))
+        require(row, 422)
+        account, session = _create_verified_account(phone, name, password_hash, evidence)
+        _apply_activation_record(account, name, challenge_digest=token_digest, record_mode=record_mode, candidate=candidate)
+        execute("""
+            UPDATE faheem_mvp.identity_challenges SET consumed_at=now(), encrypted_nonce=NULL, verified_evidence=NULL
+            WHERE digest=%s
+        """, (token_digest,))
+        return session
 
 
 def _reserve_phone_proof(reference):
@@ -211,16 +280,29 @@ def verify_telegram_registration(telegram_id, proof, verifier=None):
 
 
 @transaction.atomic
-def finish_telegram_registration(token, name, password):
+def finish_telegram_registration(token, name, password, *, record_mode=None, candidate=None):
     require(config("phone_verifier_approval"), 503)
-    require(TOKEN.fullmatch(token) and one("""
+    record_mode = _validate_candidate_choice(record_mode, candidate)
+    token_digest = digest(token) if isinstance(token, str) and TOKEN.fullmatch(token) else None
+    require(token_digest and one("""
         SELECT 1 FROM faheem_mvp.identity_challenges
         WHERE digest=%s AND kind='phone' AND telegram_id IS NOT NULL AND verified_evidence IS NOT NULL
           AND expires_at>now() AND consumed_at IS NULL
-    """, (digest(token),)), 422)
+    """, (token_digest,)), 422)
     password_hash = _registration_password(name, password)
-    row = _consume("phone", token)
-    return _create_verified_account(row["phone"], name, password_hash, row["verified_evidence"], telegram_id=row["telegram_id"])
+    row = one("""
+        SELECT phone, verified_evidence, telegram_id FROM faheem_mvp.identity_challenges
+        WHERE digest=%s AND kind='phone' FOR UPDATE
+    """, (token_digest,))
+    account, session = _create_verified_account(
+        row["phone"], name, password_hash, row["verified_evidence"], telegram_id=row["telegram_id"]
+    )
+    _apply_activation_record(account, name, challenge_digest=token_digest, record_mode=record_mode, candidate=candidate)
+    execute("""
+        UPDATE faheem_mvp.identity_challenges SET consumed_at=now(), encrypted_nonce=NULL, verified_evidence=NULL
+        WHERE digest=%s
+    """, (token_digest,))
+    return session
 
 
 def login(phone, password):
@@ -517,14 +599,15 @@ def _candidate_search_allowed(account):
     """, (account,)), 409)
 
 
-def claim_candidates(account, year, university_id=None):
-    _candidate_search_allowed(account)
-    rate_limit(f"claim-candidates:{account}", 5)
-    name = arabic_key(profile(account)["display_name"])
+def _search_candidate_rows(display_name, year, university_id=None):
+    name = arabic_key(display_name)
     words = name.split()
-    require(len(words) >= 2, 422)
+    require(2 <= len(words) <= 10 and all(
+        all(unicodedata.category(char)[0] in {"L", "M"} or char.isdigit() for char in word) for word in words
+    ), 422)
     prefix = like_pattern(" ".join(words[:3])) + " %" if len(words) >= 3 else ""
-    rows = query("""
+    limit = max(1, min(50, config("claim_candidate_limit")))
+    return query("""
         SELECT r.id,r.official_name,y.label AS academic_year,d.name AS department
         FROM faheem_mvp.academic_records r JOIN faheem_mvp.yearly_exam_identities i ON i.academic_record_id=r.id
         JOIN faheem_mvp.academic_years y ON y.id=i.academic_year_id
@@ -532,17 +615,67 @@ def claim_candidates(account, year, university_id=None):
         WHERE r.provenance='faculty' AND r.replaced_by IS NULL AND y.start_year=%s
           AND (r.normalized_name=%s OR (%s::text IS NULL AND r.normalized_name LIKE %s))
           AND (%s::text IS NULL OR r.university_id=%s)
-        ORDER BY (r.normalized_name=%s) DESC,r.normalized_name,r.id LIMIT 5
-    """, (year, name, university_id, prefix, university_id, university_id, name))
-    expires = now() + timedelta(minutes=10)
+        ORDER BY (r.normalized_name=%s) DESC,r.normalized_name,r.id LIMIT %s
+    """, (year, name, university_id, prefix, university_id, university_id, name, limit))
+
+
+def _store_candidates(rows, *, account_id=None, challenge_digest=None, expires=None):
+    expires = expires or (now() + timedelta(minutes=10))
     results = []
+    for row in rows:
+        token = secrets.token_hex(32)
+        insert("claim_candidates", {
+            "digest": digest(token),
+            "account_id": account_id,
+            "challenge_digest": challenge_digest,
+            "record_id": row.pop("id"),
+            "expires_at": expires,
+        })
+        results.append({**row, "candidate": token})
+    return results
+
+
+def claim_candidates(account, year, university_id=None):
+    _candidate_search_allowed(account)
+    rate_limit(f"claim-candidates:{account}", 5)
+    rows = _search_candidate_rows(profile(account)["display_name"], year, university_id)
     with transaction.atomic():
-        for row in rows:
-            token = secrets.token_hex(32)
-            insert("claim_candidates", {"digest": digest(token), "account_id": account, "record_id": row.pop("id"),
-                                       "expires_at": expires})
-            results.append({**row, "candidate": token})
+        results = _store_candidates(rows, account_id=account)
         audit("academic_candidates_previewed", account, year, "exact-id" if university_id else "name")
+    return results
+
+
+def preactivation_candidates(token, name, year, university_id=None, *, phone=None, proof=None,
+                             verifier=None, telegram_onboarding=False):
+    require(config("academic_claims") and config("claim_candidate_approval"), 503)
+    require(TOKEN.fullmatch(token), 422)
+    require(len(name) <= 150 and 2 <= len(re.split("[ -]", name)) <= 10 and all(
+        word and all(unicodedata.category(char)[0] in {"L", "M"} for char in word) for word in re.split("[ -]", name)
+    ), 422)
+    token_digest = digest(token)
+    if telegram_onboarding:
+        require(config("phone_verifier_approval"), 503)
+        challenge_row = one("""
+            SELECT digest, expires_at FROM faheem_mvp.identity_challenges
+            WHERE digest=%s AND kind='phone' AND telegram_id IS NOT NULL AND verified_evidence IS NOT NULL
+              AND consumed_at IS NULL AND expires_at>now()
+        """, (token_digest,))
+        require(challenge_row, 422)
+    else:
+        phone = phone_number(phone)
+        _verify_challenge_proof(phone, token, proof, verifier=verifier)
+        challenge_row = one("""
+            SELECT digest, expires_at FROM faheem_mvp.identity_challenges
+            WHERE digest=%s AND kind='phone' AND telegram_id IS NULL AND phone=%s
+              AND consumed_at IS NULL AND expires_at>now()
+        """, (token_digest, phone))
+        require(challenge_row, 422)
+    rate_limit(f"preactivation-candidates:{token_digest}", 5)
+    rows = _search_candidate_rows(name, year, university_id)
+    expires = min(challenge_row["expires_at"], now() + timedelta(minutes=10))
+    with transaction.atomic():
+        results = _store_candidates(rows, challenge_digest=token_digest, expires=expires)
+        audit("preactivation_candidates_previewed", None, year, "exact-id" if university_id else "name")
     return results
 
 
@@ -566,14 +699,23 @@ def select_candidate(account, token):
 @transaction.atomic
 def provisional_record(account, name):
     require(config("academic_claims"), 503)
-    require(2 <= len(name.split()) <= 10 and 3 <= len(name) <= 150
-            and all(char.isspace() or unicodedata.category(char)[0] in "LM" for char in name), 422)
     one("SELECT id FROM faheem_mvp.student_accounts WHERE id=%s FOR UPDATE", (account,))
     require(not one("SELECT 1 FROM faheem_mvp.academic_account_links WHERE account_id=%s AND ended_at IS NULL", (account,)), 409)
-    record = insert("academic_records", {"official_name": name, "normalized_name": arabic_key(name),
-                                         "provenance": "user_submitted"}, returning="id")
-    insert("academic_account_links", {"account_id": account, "academic_record_id": record, "evidence_ref": "self-declaration"})
-    return record
+    return _insert_provisional_record(account, name)
+
+
+def _replace_active_link(actor, account, record, evidence):
+    """End any prior active link, mark replaced provisional records, and insert the new official link."""
+    prior = one("SELECT id, academic_record_id FROM faheem_mvp.academic_account_links WHERE account_id=%s AND ended_at IS NULL",
+                (account,))
+    if prior and prior["academic_record_id"] != record:
+        execute("UPDATE faheem_mvp.academic_records SET replaced_by=%s WHERE id=%s AND provenance='user_submitted'",
+                (record, prior["academic_record_id"]))
+        execute("UPDATE faheem_mvp.academic_account_links SET ended_at=now() WHERE id=%s", (prior["id"],))
+        audit("academic_link_replaced", actor, f"{account}:{prior['academic_record_id']}->{record}", evidence)
+    if not prior or prior["academic_record_id"] != record:
+        insert("academic_account_links", {"account_id": account, "academic_record_id": record, "evidence_ref": evidence})
+    return prior
 
 
 @transaction.atomic
@@ -583,13 +725,31 @@ def approve_claim(claim_id, actor, evidence):
     require(claim and _official_record(claim["record_id"], lock=True), 409)
     account, record = claim["account_id"], claim["record_id"]
     one("SELECT id FROM faheem_mvp.student_accounts WHERE id=%s FOR UPDATE", (account,))
-    prior = one("SELECT id, academic_record_id FROM faheem_mvp.academic_account_links WHERE account_id=%s AND ended_at IS NULL",
-                (account,))
-    if prior and prior["academic_record_id"] != record:
-        execute("UPDATE faheem_mvp.academic_records SET replaced_by=%s WHERE id=%s AND provenance='user_submitted'",
-                (record, prior["academic_record_id"]))
-        execute("UPDATE faheem_mvp.academic_account_links SET ended_at=now() WHERE id=%s", (prior["id"],))
-    if not prior or prior["academic_record_id"] != record:
-        insert("academic_account_links", {"account_id": account, "academic_record_id": record, "evidence_ref": evidence})
+    _replace_active_link(actor, account, record, evidence)
     execute("UPDATE faheem_mvp.record_claims SET state='approved' WHERE id=%s", (claim_id,))
     audit("academic_claim_approved", actor, claim_id, evidence)
+
+
+@transaction.atomic
+def reject_claim(claim_id, actor, evidence):
+    """Reject a pending claim with atomic audit so the account is free to submit another."""
+    require(config("academic_claims"), 503)
+    require(isinstance(evidence, str) and EVIDENCE.fullmatch(evidence), 422)
+    claim = one("SELECT id FROM faheem_mvp.record_claims WHERE id=%s AND state='pending' FOR UPDATE", (claim_id,))
+    require(claim, 409)
+    execute("UPDATE faheem_mvp.record_claims SET state='rejected' WHERE id=%s", (claim_id,))
+    audit("academic_claim_rejected", actor, claim_id, evidence)
+
+
+@transaction.atomic
+def relink_account(actor, account, record, evidence):
+    """Replace an account's active official or provisional link with atomic audit."""
+    require(config("academic_claims"), 503)
+    require(isinstance(evidence, str) and EVIDENCE.fullmatch(evidence), 422)
+    require(one("SELECT id FROM faheem_mvp.student_accounts WHERE id=%s FOR UPDATE", (account,)), 404)
+    require(_official_record(record, lock=True), 409)
+    prior = _replace_active_link(actor, account, record, evidence)
+    require(not prior or prior["academic_record_id"] != record, 409, "ALREADY_LINKED_TO_RECORD")
+    execute("UPDATE faheem_mvp.record_claims SET state='rejected' WHERE account_id=%s AND state='pending'", (account,))
+    if not prior:
+        audit("academic_link_assigned", actor, f"{account}:{record}", evidence)

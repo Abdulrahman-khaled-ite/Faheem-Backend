@@ -45,6 +45,13 @@ def _record_check(kind, item, state, provider):
         }, now() + timedelta(minutes=config("alert_window_minutes")))
 
 
+def _marks_folder_id(year):
+    """Return the configured Academic Year folder ID for marks copies, if valid."""
+    mapping = config("managed_marks_year_folders")
+    folder = mapping.get(str(year)) if isinstance(mapping, dict) and year is not None else None
+    return folder if isinstance(folder, str) and folder else None
+
+
 def replace_copy(drive, reference, prior, pdf, *, year=None):
     # Retrying after an unknown provider result must locate the same replacement.
     suffix = digest(prior)[:18]
@@ -57,9 +64,12 @@ def ensure_marks_copy(job, revision, pdf, drive):
         SELECT y.start_year FROM faheem_mvp.publication_scopes s
         JOIN faheem_mvp.academic_years y ON y.id=s.academic_year_id WHERE s.id=%s
     """, (job["scope_id"],))["start_year"]
+    folder = _marks_folder_id(year)
     if prior and not prior["revoked_at"] and drive.verified_copy(
         prior["provider_id"], revision["digest"], revision["byte_size"], year=year,
     ):
+        if folder and prior.get("folder_id") != folder:
+            execute("UPDATE faheem_mvp.managed_copies SET folder_id=%s WHERE id=%s", (folder, prior["id"]))
         return True
     reference = f"{revision['snapshot_ref']}-{job['id']}-{job['attempt']}"
     provider = (replace_copy(drive, reference, prior["provider_id"], pdf, year=year) if prior
@@ -75,13 +85,16 @@ def ensure_marks_copy(job, revision, pdf, drive):
             return False
         if prior:
             execute("""
-                UPDATE faheem_mvp.managed_copies SET provider_id=%s,verified_at=now(),revoked_at=NULL,deletion_verified_at=NULL
+                UPDATE faheem_mvp.managed_copies SET provider_id=%s,folder_id=COALESCE(%s,folder_id),
+                    verified_at=now(),revoked_at=NULL,deletion_verified_at=NULL
                 WHERE id=%s
-            """, (provider, prior["id"]))
+            """, (provider, folder, prior["id"]))
             if prior["provider_id"] != provider:
                 insert("retired_managed_files", {"provider_id": prior["provider_id"]}, ignore=True)
         else:
-            insert("managed_copies", {"revision_id": revision["id"], "provider_id": provider, "verified_at": now()})
+            insert("managed_copies", {
+                "revision_id": revision["id"], "provider_id": provider, "folder_id": folder, "verified_at": now(),
+            })
     return True
 
 
@@ -116,8 +129,17 @@ def _reconcile_copy(drive, kind, item, *, allow_repair):
         if provider != prior:
             execute(f"UPDATE faheem_mvp.{table} SET provider_id=%s WHERE id=%s", (provider, item["id"]))
             if kind == "marks":
-                execute("UPDATE faheem_mvp.managed_copies SET verified_at=now() WHERE id=%s", (item["id"],))
+                execute("""
+                    UPDATE faheem_mvp.managed_copies SET folder_id=COALESCE(%s,folder_id),verified_at=now() WHERE id=%s
+                """, (_marks_folder_id(year), item["id"]))
             insert("retired_managed_files", {"provider_id": prior}, ignore=True)
+        elif kind == "marks" and state == "verified":
+            folder = _marks_folder_id(year)
+            if folder:
+                execute("""
+                    UPDATE faheem_mvp.managed_copies SET folder_id=%s
+                    WHERE id=%s AND folder_id IS DISTINCT FROM %s
+                """, (folder, item["id"], folder))
         _record_check(kind, item, state, provider)
 
 

@@ -13,14 +13,14 @@
             <div class="library-branches">
                 <a href="{{ all_years_url }}" {% if not filters.study_year %}aria-current="page"{% endif %}>كل السنوات</a>
                 {% for year in navigation.study_years %}
-                    <a href="{{ year.url }}" {% if year.id == filters.study_year %}aria-current="page"{% endif %}>السنة {{ year.id }}</a>
+                    <a href="{{ year.url }}" {% if year.id == filters.study_year %}aria-current="page"{% endif %}>السنة {{ year.id }} ({{ year.count }})</a>
                 {% endfor %}
             </div>
             {% if filters.study_year and navigation.courses %}
                 <h3>مقررات السنة {{ filters.study_year }}</h3>
                 <div class="library-branches">
                     {% for course in navigation.courses %}
-                        <a href="{{ course.url }}" {% if course.id == filters.course %}aria-current="page"{% endif %}>{{ course.name }}</a>
+                        <a href="{{ course.url }}" {% if course.id == filters.course %}aria-current="page"{% endif %}>{{ course.name }} ({{ course.count }})</a>
                     {% endfor %}
                 </div>
             {% endif %}
@@ -29,7 +29,7 @@
                 <div class="library-branches">
                     <a href="{{ all_calendar_url }}" {% if not filters.academic_year %}aria-current="page"{% endif %}>كل الأعوام</a>
                     {% for year in navigation.academic_years %}
-                        <a href="{{ year.url }}" {% if year.id == filters.academic_year %}aria-current="page"{% endif %}><bdi>{{ year.label }}</bdi></a>
+                        <a href="{{ year.url }}" {% if year.id == filters.academic_year %}aria-current="page"{% endif %}><bdi>{{ year.label }}</bdi> ({{ year.count }})</a>
                     {% endfor %}
                 </div>
             {% endif %}
@@ -80,7 +80,7 @@
         {% for item in items %}
             <li>
                 <a href="{% url 'student_download' item.id %}">{{ item.title }}</a>
-                <small>{{ item.course }} · {{ item.type_label }} · {{ item.attribution }} {% if item.academic_year %} · <bdi>{{ item.academic_year }}</bdi> {% endif %}</small>
+                <small>{{ item.course }} · السنة {{ item.study_year }} · {{ item.type_label }} · {{ item.source_label }} · {{ item.attribution }}{% if item.submitted_at %} · <bdi>{{ item.submitted_at|date:"Y-m-d" }}</bdi>{% endif %}{% if item.academic_year %} · <bdi>{{ item.academic_year }}</bdi>{% endif %}</small>
                 {% if item.archived_at %}<small>نسخة مؤرشفة</small>{% endif %}
                 <a href="{% url 'student_download' item.id %}?preview=1">معاينة</a>
                 <a href="{% url 'student_zanqa' item.course_id %}">زنقة المقرر</a>

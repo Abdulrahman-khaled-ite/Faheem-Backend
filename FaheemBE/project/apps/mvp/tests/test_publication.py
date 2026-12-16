@@ -7,11 +7,12 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from django.conf import settings
-from django.db import connection, connections, transaction
+from django.db import DatabaseError, connection, connections, transaction
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils.timezone import now
 
-from ..ingestion import prepare_marks, process_marks
+from .. import identity, identity_repair, ingestion, operations
+from ..ingestion import _known_candidates_unchanged, artifact_path, prepare_marks, process_marks
 from ..operations import dispatch_events, resend, send_alerts
 from ..parser_scope import register_profile, verified_context
 from ..publication import publish_marks
@@ -89,10 +90,13 @@ class OfficialMarksTest(PublicationFixture, TestCase):
 
     def test_scoped_alternate_layout_is_verified_and_recorded_in_the_attempt(self):
         alternate = {**self.context, "final_column": "العلامة النهائية"}
-        schema = {"layouts": {
+        schema = {"study_year": 1, "layouts": {
             key: {"context": {field: {"text": value} for field, value in context.items()}}
             for key, context in (("first", alternate), ("second", self.context))
         }}
+        with self.assertRaisesRegex(Exception, "PARSER_STUDY_YEAR_MISMATCH"):
+            register_profile({"profile_id": "bad-year", "scope_id": self.scope, "evidence_ref": "synthetic-layout",
+                              "schema": {**schema, "study_year": 4}})
         register_profile({"profile_id": "test-layouts", "scope_id": self.scope, "evidence_ref": "synthetic-layout", "schema": schema})
         execute("UPDATE faheem_mvp.faculty_roots SET parser_profile_id='test-layouts' WHERE id='test-root'")
         self.observe("approved-alternate-layout", 1)
@@ -175,23 +179,138 @@ class OfficialMarksTest(PublicationFixture, TestCase):
         drive = Mock()
         drive.metadata.return_value = {"version": "1", "mimeType": "application/pdf", "parents": ["test-root"], "trashed": False}
         drive.verified_copy.return_value = True
+        calls = []
+        manifest_raw = [None]
+        manifest_digest = [None]
+        poll_count = [0]
+
         def extract(url, path, secret, payload, *, timeout):
-            result = {key: payload[key] for key in ("schema_version", "job_id", "attempt", "profile_id", "revision_id", "pdf_digest")}
-            result.update(context_verified=True, page_context=[self.context], rows=[self.row(1, 0)])
-            return Mock(content=encoded(result).encode())
+            calls.append(path)
+            if path == "/v1/extract/jobs":
+                result = {key: payload[key] for key in (
+                    "schema_version", "job_id", "attempt", "correlation_id",
+                    "profile_id", "profile_digest", "revision_id", "pdf_digest",
+                )}
+                result.update(context_verified=True, page_context=[self.context],
+                              document_summary={"pages_total": 1, "pages_checked": 1, "text_layer": True,
+                                                "layout_id": None, "failure_reason": None, "rows_total": 2,
+                                                "rows_valid": 1, "rows_blank": 0, "rows_absent": 0,
+                                                "rows_unreadable": 0, "repeated_headers": 0},
+                              rows=[self.row(1, 0), self.row(99, 55)])
+                manifest_raw[0] = encoded(result).encode()
+                manifest_digest[0] = digest(manifest_raw[0])
+                return Mock(status_code=202, json=Mock(return_value={
+                    "schema_version": "1.0", "job_id": payload["job_id"], "attempt": payload["attempt"],
+                    "correlation_id": payload["correlation_id"], "status": "accepted", "sequence": 1,
+                }))
+            if path == "/v1/extract/status":
+                poll_count[0] += 1
+                if poll_count[0] == 1:
+                    return Mock(status_code=200, json=Mock(return_value={
+                        "schema_version": "1.0", "job_id": payload["job_id"], "attempt": payload["attempt"],
+                        "correlation_id": payload["correlation_id"], "status": "running", "sequence": 2,
+                    }))
+                return Mock(status_code=200, json=Mock(return_value={
+                    "schema_version": "1.0", "job_id": payload["job_id"], "attempt": payload["attempt"],
+                    "correlation_id": payload["correlation_id"], "status": "completed", "sequence": 3,
+                    "artifact_ref": "art-worker-1", "artifact_digest": manifest_digest[0],
+                }))
+            if path == "/v1/extract/artifact":
+                return Mock(status_code=200, content=manifest_raw[0])
+            raise AssertionError(f"Unexpected path {path}")
+
         job = self.prepare()
+        queue = Mock()
         with TemporaryDirectory() as private_root, override_settings(MVP_PRIVATE_ROOT=Path(private_root), MVP_CONFIG={
             **settings.MVP_CONFIG, "official_ingestion": True, "ingestion_token": "synthetic-token",
         }), patch("apps.mvp.ingestion.request_json", side_effect=extract):
             snapshots = Path(private_root, "snapshots")
             snapshots.mkdir()
             (snapshots / f"{ref}.pdf").write_bytes(body)
+            # Step 1: accepted -> releases worker cleanly on same attempt ('extracting', lease_until IS NULL).
+            process_marks(job["id"], drive)
+            yielded = one("SELECT state,attempt,lease_until FROM faheem_mvp.processing_jobs WHERE id=%s", (job["id"],))
+            self.assertEqual(("extracting", 1, None), (yielded["state"], yielded["attempt"], yielded["lease_until"]))
+            # Step 2: still running -> yields again without creating attempt 2.
+            execute("UPDATE faheem_mvp.processing_jobs SET next_attempt_at=now()-interval '1 second' WHERE id=%s", (job["id"],))
+            operations.dispatch_marks(queue)
+            self.assertEqual(job["id"], queue.eval.call_args.args[-1])
+            process_marks(job["id"], drive)
+            self.assertEqual(("extracting", 1), tuple(one("SELECT state,attempt FROM faheem_mvp.processing_jobs WHERE id=%s", (job["id"],)).values()))
+            # Step 3: completed -> pulls checksummed artifact and publishes atomically on attempt 1.
+            execute("UPDATE faheem_mvp.processing_jobs SET next_attempt_at=now()-interval '1 second' WHERE id=%s", (job["id"],))
             process_marks(job["id"], drive)
             artifact = next(Path(private_root, "manifests").rglob("*.enc"))
             self.assertEqual(artifact.name.split(".")[0], digest(unseal(artifact.read_bytes())))
+            operations.run_retention(drive)
+            self.assertFalse(artifact.exists())
+        self.assertEqual(["/v1/extract/jobs", "/v1/extract/status", "/v1/extract/status", "/v1/extract/artifact"], calls)
         self.assertEqual("published", one("SELECT state FROM faheem_mvp.processing_jobs WHERE id=%s", (job["id"],))["state"])
         self.assertEqual(0, self.grades()[0]["final_mark"])
         self.assertEqual(digest(body), one("SELECT source_digest FROM faheem_mvp.processing_artifacts WHERE job_id=%s", (job["id"],))["source_digest"])
+        # Durable row evidence remains inspectable even after encrypted temporary manifest expires.
+        evidence = operations.export_processing_evidence(job["id"])
+        self.assertEqual({"applied", "unknown_exam_number"}, {row["disposition"] for row in evidence["row_dispositions"]})
+        self.assertEqual(1, evidence["operation"]["committed_version"])
+
+    def test_q197_reconciles_lost_remote_job_and_persists_blocked_document_summary(self):
+        body = b"%PDF-1.7 synthetic-image-only-fixture"
+        revision, _ = self.observe("scan-only-pdf", 1)
+        ref = str(uuid4())
+        execute("UPDATE faheem_mvp.source_revisions SET digest=%s,byte_size=%s,snapshot_ref=%s WHERE id=%s",
+                (digest(body), len(body), ref, revision))
+        drive = Mock()
+        drive.metadata.return_value = {"version": "1", "mimeType": "application/pdf", "parents": ["test-root"], "trashed": False}
+        drive.verified_copy.return_value = True
+        step = [0]
+        blocked_raw = [None]
+
+        def remote(url, path, secret, payload, *, timeout):
+            step[0] += 1
+            if path == "/v1/extract/jobs" and step[0] == 1:
+                return Mock(status_code=202, json=Mock(return_value={
+                    "schema_version": "1.0", "job_id": payload["job_id"], "attempt": payload["attempt"],
+                    "correlation_id": payload["correlation_id"], "status": "accepted", "sequence": 1,
+                }))
+            if path == "/v1/extract/status":
+                return Mock(status_code=404, json=Mock(return_value={"code": "EXTRACTION_JOB_NOT_FOUND"}))
+            if path == "/v1/extract/jobs":
+                manifest = {
+                    "schema_version": "1.0", "job_id": payload["job_id"], "attempt": payload["attempt"],
+                    "correlation_id": payload["correlation_id"], "revision_id": payload["revision_id"],
+                    "profile_id": payload["profile_id"], "profile_digest": payload["profile_digest"],
+                    "pdf_digest": payload["pdf_digest"], "context_verified": False, "rows": [],
+                    "document_summary": {"pages_total": 2, "pages_checked": 0, "text_layer": False,
+                                         "layout_id": None, "failure_reason": "IMAGE_ONLY_PDF_UNSUPPORTED",
+                                         "rows_total": 0, "rows_valid": 0, "rows_blank": 0,
+                                         "rows_absent": 0, "rows_unreadable": 0, "repeated_headers": 0},
+                }
+                blocked_raw[0] = encoded(manifest).encode()
+                return Mock(status_code=202, json=Mock(return_value={
+                    "schema_version": "1.0", "job_id": payload["job_id"], "attempt": payload["attempt"],
+                    "correlation_id": payload["correlation_id"], "status": "completed", "sequence": 3,
+                    "artifact_ref": "art-blocked", "artifact_digest": digest(blocked_raw[0]),
+                }))
+            if path == "/v1/extract/artifact":
+                return Mock(status_code=200, content=blocked_raw[0])
+            raise AssertionError(f"Unexpected path {path}")
+
+        job = self.prepare()
+        with TemporaryDirectory() as private_root, override_settings(MVP_PRIVATE_ROOT=Path(private_root), MVP_CONFIG={
+            **settings.MVP_CONFIG, "official_ingestion": True, "ingestion_token": "synthetic-token",
+        }), patch("apps.mvp.ingestion.request_json", side_effect=remote):
+            snapshots = Path(private_root, "snapshots")
+            snapshots.mkdir()
+            (snapshots / f"{ref}.pdf").write_bytes(body)
+            process_marks(job["id"], drive)
+            execute("UPDATE faheem_mvp.processing_jobs SET next_attempt_at=now()-interval '1 second' WHERE id=%s", (job["id"],))
+            process_marks(job["id"], drive)
+            self.assertEqual("waiting_source", one("SELECT state FROM faheem_mvp.processing_jobs WHERE id=%s", (job["id"],))["state"])
+            execute("UPDATE faheem_mvp.processing_jobs SET next_attempt_at=now()-interval '1 second' WHERE id=%s", (job["id"],))
+            process_marks(job["id"], drive)
+        blocked = one("SELECT state,reason,summary FROM faheem_mvp.processing_jobs WHERE id=%s", (job["id"],))
+        self.assertEqual(("blocked", "DOCUMENT_CONTEXT_INVALID"), (blocked["state"], blocked["reason"]))
+        self.assertEqual("IMAGE_ONLY_PDF_UNSUPPORTED", blocked["summary"]["document"]["failure_reason"])
 
     def test_ac_14_unknown_telegram_delivery_requires_manual_resend(self):
         send = Mock(side_effect=["unknown", "sent"])
@@ -249,6 +368,104 @@ class OfficialMarksTest(PublicationFixture, TestCase):
         evidence = query("SELECT disposition FROM faheem_mvp.processing_row_evidence WHERE job_id=%s", (job["id"],))
         self.assertEqual({"applied", "blank", "unknown_exam_number", "fallback_blank"},
                          {row["disposition"] for row in evidence})
+
+    def test_u11_component_only_flag_controls_same_final_publication_effect(self):
+        self.observe("marks-base", 1)
+        self.finish(self.prepare(), [self.row(1, 75, {"written": 25})])
+        self.observe("marks-comp", 2)
+        job = self.prepare()
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "component_only_updates": False}):
+            self.assertEqual("no_change", self.finish(job, [self.row(1, 75, {"written": 30})]))
+        self.assertEqual(1, one("SELECT version FROM faheem_mvp.publication_scopes WHERE id=%s", (self.scope,))["version"])
+        self.assertEqual({"written": 25}, self.grades()[0]["components"])
+        self.assertEqual(1, self.events("MarksPublicationCommitted"))
+        dispositions = {row["disposition"] for row in query("SELECT disposition FROM faheem_mvp.processing_row_evidence WHERE job_id=%s", (job["id"],))}
+        self.assertEqual({"unchanged"}, dispositions)
+
+    def test_error_during_accepted_write_rolls_back_publication_grades_identities_and_outbox(self):
+        insert("telegram_admins", {"telegram_id": 42, "role": "super_admin", "scopes": json_value([])})
+        rev_digest = digest("rollback-pdf")
+        rev, _ = self.observe("rollback-pdf", 1)
+        execute("UPDATE faheem_mvp.source_revisions SET digest=%s WHERE id=%s", (rev_digest, rev))
+        first = self.prepare()
+        unknown_row = {"exam_number": "99", "raw_name": "طالب تراجع", "row_ref": "page:1/row:2",
+                       "mark": 88, "state": "valid", "components": {}}
+        self.assertEqual("pending", self.finish(first, [unknown_row]))
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "academic_claims": True, "official_ingestion": True}):
+            identity_repair.stage_identity_intent(
+                42, first["id"], "page:1/row:2", "99", "U-099", "طالب تراجع", "card-99", digest("card-99"),
+            )
+            operations.reextract(42, first["id"], "retry-rollback")
+            retry_job = self.prepare()
+            with patch("apps.mvp.publication.invalidate_records", side_effect=DatabaseError("injected failure")):
+                with self.assertRaises(DatabaseError):
+                    self.finish(retry_job, [self.row(1, 70), unknown_row])
+        self.assertEqual(0, one("SELECT version FROM faheem_mvp.publication_scopes WHERE id=%s", (self.scope,))["version"])
+        self.assertEqual([], self.grades())
+        self.assertIsNone(one("SELECT id FROM faheem_mvp.academic_records WHERE university_id='U-099'"))
+        self.assertEqual(0, self.events("MarksPublicationCommitted"))
+
+    def test_marks_source_download_enforces_u05_audience_active_revision_and_keeps_results_readable(self):
+        body = b"%PDF-1.7-official-source"
+        rev, _ = self.observe("official-src", 1)
+        execute("UPDATE faheem_mvp.source_revisions SET digest=%s,byte_size=%s WHERE id=%s",
+                (digest(body), len(body), rev))
+        self.assertEqual("published", self.finish(self.prepare(), [self.row(1, 83)]))
+        acc1 = insert("student_accounts", {"phone": "0912345681", "display_name": "Authorized",
+                                           "phone_evidence_ref": "proof-1", "password_hash": "unused"}, returning="id")
+        acc2 = insert("student_accounts", {"phone": "0912345682", "display_name": "Other",
+                                           "phone_evidence_ref": "proof-2", "password_hash": "unused"}, returning="id")
+        insert("academic_account_links", {"account_id": acc1, "academic_record_id": self.records[1], "evidence_ref": "ok"})
+        insert("academic_account_links", {"account_id": acc2, "academic_record_id": self.records[5], "evidence_ref": "ok"})
+        tok1, tok2 = identity._new_session(acc1), identity._new_session(acc2)
+        session = self.client.session
+        session["student_token"] = tok1
+        session.save()
+
+        api_url = f"/api/v1/student/results/{self.scope}/source"
+        web_url = f"/results/{self.scope}/source"
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "academic_reads": True, "marks_source_disclosure": ""}):
+            self.assertEqual(403, self.client.get(api_url, HTTP_AUTHORIZATION=f"Bearer {tok1}").status_code)
+            self.assertEqual(403, self.client.get(web_url).status_code)
+            self.assertEqual(83, self.client.get("/api/v1/student/results", HTTP_AUTHORIZATION=f"Bearer {tok1}").json()["attempts"][0]["final_mark"])
+
+        drive = Mock()
+        drive.verified_copy.return_value = True
+        drive.bytes.return_value = body
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "academic_reads": True,
+                                       "marks_source_disclosure": "enrolled_or_graded"}), \
+                patch("apps.mvp.publication.GoogleDrive", return_value=drive):
+            self.assertEqual(403, self.client.get(api_url, HTTP_AUTHORIZATION=f"Bearer {tok2}").status_code)
+            ok_api = self.client.get(api_url, HTTP_AUTHORIZATION=f"Bearer {tok1}")
+            self.assertEqual(200, ok_api.status_code)
+            self.assertEqual(body, ok_api.content)
+            self.assertEqual(body, self.client.get(web_url).content)
+
+            drive.verified_copy.return_value = False
+            outage = self.client.get(api_url, HTTP_AUTHORIZATION=f"Bearer {tok1}")
+            self.assertEqual(503, outage.status_code)
+            self.assertEqual("60", outage.headers["Retry-After"])
+            self.assertEqual("no-store", outage.headers["Cache-Control"])
+            self.assertEqual({"detail": "MANAGED_COPY_UNAVAILABLE"}, outage.json())
+            self.assertEqual(83, self.client.get("/api/v1/student/results", HTTP_AUTHORIZATION=f"Bearer {tok1}").json()["attempts"][0]["final_mark"])
+
+            execute("UPDATE faheem_mvp.managed_copies SET revoked_at=now() WHERE revision_id=%s", (rev,))
+            self.assertEqual(404, self.client.get(api_url, HTTP_AUTHORIZATION=f"Bearer {tok1}").status_code)
+
+    def test_late_competitor_deletion_allows_commit_while_recovered_candidate_holds(self):
+        self.observe("comp-deleted", 1)
+        self.observe("comp-recovered", 1, availability="unavailable")
+        self.observe("winner", 2)
+        job = self.prepare()
+        file_win = one("SELECT id FROM faheem_mvp.drive_files WHERE provider_id='winner'")["id"]
+        drive = Mock()
+        drive.metadata.side_effect = lambda pid: (
+            {"version": "1", "trashed": True} if pid == "comp-deleted" else {"version": "1", "trashed": False}
+        )
+        self.assertFalse(_known_candidates_unchanged(drive, job, file_win))
+        self.assertEqual("deleted", one("SELECT availability FROM faheem_mvp.drive_files WHERE provider_id='comp-deleted'")["availability"])
+        execute("UPDATE faheem_mvp.drive_files SET availability='deleted' WHERE provider_id='comp-recovered'")
+        self.assertTrue(_known_candidates_unchanged(drive, job, file_win))
 
 
 @skipUnless(connection.vendor == "postgresql", "Publication row locks require PostgreSQL")

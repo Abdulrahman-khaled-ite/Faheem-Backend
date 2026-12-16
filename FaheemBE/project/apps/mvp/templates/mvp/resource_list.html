@@ -11,7 +11,16 @@
                         <small><bdi>{{ item.attribution }}</bdi>{% if item.academic_year %} · <bdi>{{ item.academic_year }}</bdi>{% endif %}</small>
                     {% endif %}
                     {% if directory %}<small><a href="{% url 'student_zanqa' item.course_id %}"><bdi>{{ item.course }}</bdi></a></small>{% endif %}
+                    {% if item.zanqa_section_label or item.revision_day %}
+                        <small>{% if item.zanqa_section_label %}{{ item.zanqa_section_label }}{% endif %}{% if item.zanqa_section_label and item.revision_day %} · {% endif %}{% if item.revision_day %}اليوم {{ item.revision_day }}{% endif %}</small>
+                    {% endif %}
                     {% if item.description %}<p dir="auto">{{ item.description }}</p>{% endif %}
+                    {% if item.setup_steps %}
+                        <ol class="setup-steps">{% for step in item.setup_steps %}<li dir="auto">{{ step }}</li>{% endfor %}</ol>
+                    {% endif %}
+                    {% if item.attachment_material_id %}
+                        <small><a href="{% url 'student_download' item.attachment_material_id %}?preview=1">مرفق دليل التثبيت (معاينة)</a></small>
+                    {% endif %}
                 </div>
                 {% if item.software_platform or item.software_version or item.software_requirements %}
                     <dl class="resource-facts">

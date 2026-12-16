@@ -8,8 +8,8 @@
         {% csrf_token %}
         <label for="course">المقرر</label>
         <select id="course" name="course" required>{% for course in courses %}<option value="{{ course.id }}">{{ course.name }}</option>{% endfor %}</select>
-        <label for="year">العام الأكاديمي</label>
-        <select id="year" name="year" required>{% for year in years %}<option value="{{ year.start_year }}">{{ year.label }}</option>{% endfor %}</select>
+        <label for="year">العام الأكاديمي (اختياري)</label>
+        <select id="year" name="year"><option value="">عامة لكل الأعوام</option>{% for year in years %}<option value="{{ year.start_year }}">{{ year.label }}</option>{% endfor %}</select>
         <label for="rights">مرجع حقوق النشر أو إذن المشاركة</label>
         <input id="rights" name="rights" minlength="3" maxlength="150" dir="ltr" required>
         <label for="title">العنوان</label><input id="title" name="title" minlength="3" maxlength="150" required>

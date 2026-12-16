@@ -11,6 +11,10 @@
         <p>الملف غير متاح حالياً. أعد فتح الرابط بعد دقيقة.</p>
     {% elif status == 401 %}
         <p>سجّل الدخول للوصول إلى هذه الصفحة.</p>
+    {% elif status == 403 %}
+        <p>ليس لديك صلاحية للوصول إلى هذا الإجراء أو الصفحة.</p>
+    {% elif status == 404 %}
+        <p>المحتوى أو السجل المطلوب غير متاح.</p>
     {% elif status == 422 %}
         <p>تحقّق من الحقول المطلوبة ثم أعد المحاولة.</p>
     {% elif status == 429 %}
@@ -20,7 +24,7 @@
     {% else %}
         <p>تعذّر فتح الصفحة أو إكمال الإجراء المطلوب.</p>
     {% endif %}
-    {% if status == 503 and code == 'MANAGED_COPY_UNAVAILABLE' %}
+    {% if status == 503 and code == 'MANAGED_COPY_UNAVAILABLE' and '/library/' in request.path %}
         <p><a href="{% url 'student_library' %}">العودة إلى المكتبة</a></p>
     {% else %}
         <p><a href="{% url 'student_home' %}">{% if status == 401 %}انتقل إلى تسجيل الدخول{% else %}العودة إلى السجل الدراسي{% endif %}</a></p>

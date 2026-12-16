@@ -11,6 +11,8 @@
         {% endif %}
         <label for="name">بداية اسم الطالب</label>
         <input name="name" id="name" maxlength="150" value="{{ filters.name }}">
+        <label for="university_id">الرقم الجامعي</label>
+        <input name="university_id" id="university_id" dir="ltr" maxlength="64" value="{{ filters.university_id }}">
         <label for="year">العام الأكاديمي</label>
         <select name="academic_year_id" id="year"><option value="">كل الأعوام</option>
             {% for year in years %}<option value="{{ year.id }}" {% if filters.academic_year_id == year.id|stringformat:"s" %}selected{% endif %}>{{ year.label }}</option>{% endfor %}

@@ -367,3 +367,445 @@ class ContentTest(TestCase):
             self.assertEqual({"id": request, "state": "source_only", "guide": None, "sources": []},
                              content.guide_detail(account, request))
             self.assertEqual([], content.catalogue()["data"])
+
+    def test_s09_faculty_rename_archive_audit_and_revocation_clears_linked_guides(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from .. import drive as drive_mod
+
+        year = insert("academic_years", {"start_year": 2025, "label": "2025-2026"}, returning="id")
+        course = insert("courses", {"code": "S09-LEC", "name": "بنية الحاسوب", "original_study_year_id": 2}, returning="id")
+        root = {"id": "s09-teaching-root", "academic_year_id": year, "scope_id": None,
+                "evidence_ref": "s09-root-ev", "approved_at": "2025-01-01"}
+        insert("faculty_roots", root)
+        insert("teaching_roots", {"root_id": root["id"], "course_id": course, "category": "lecture", "rights_ref": "s09-rights"})
+        file_id = insert("drive_files", {"root_id": root["id"], "provider_id": "s09-mat-file", "parent_id": root["id"],
+                                         "name": "المحاضرة 1.pdf", "availability": "available"}, returning="id")
+        account = insert("student_accounts", {"phone": "0912345609", "display_name": "S09 Student",
+                         "phone_evidence_ref": "s09-phone", "password_hash": "unusable"}, returning="id")
+
+        drive = Mock()
+        config = {**settings.MVP_CONFIG, "content_publication": True, "content_reads": True, "ingestion_token": "mock"}
+        with TemporaryDirectory() as tmp, self.settings(MVP_PRIVATE_ROOT=Path(tmp), MVP_CONFIG=config):
+            snapshots = Path(tmp, "snapshots")
+            snapshots.mkdir()
+            data1 = b"%PDF-1.7 s09 lecture v1"
+            d1 = digest(data1)
+            (snapshots / "s09-snap-1.pdf").write_bytes(data1)
+            rev1 = insert("source_revisions", {"file_id": file_id, "digest": d1, "byte_size": len(data1),
+                          "snapshot_ref": "s09-snap-1"}, returning="id")
+            insert("source_metadata_observations", {"file_id": file_id, "revision_id": rev1, "provider_version": 1,
+                   "modified_at": "2025-10-01", "created_at": "2025-10-01", "discovery_order": 1})
+            drive.metadata.return_value = {"version": "1", "parents": [root["id"]], "trashed": False}
+            drive.stage_copy.return_value = "s09-copy-1"
+            validated = Mock(status_code=200)
+            validated.json.return_value = {"safe": True, "pdf_digest": d1}
+            content.queue_teaching(drive, root, "s09-mat-file", 1)
+            with patch("apps.mvp.content.request_json", return_value=validated):
+                content.process_teaching(drive)
+
+            mat1 = one("SELECT id,title FROM faheem_mvp.educational_materials WHERE source_revision_id=%s", (rev1,))
+            self.assertEqual("المحاضرة 1.pdf", mat1["title"])
+            self.assertEqual(1, one("SELECT count(*) AS c FROM faheem_mvp.security_audit WHERE action='faculty_material_published' AND subject_ref=%s", (str(mat1["id"]),))["c"])
+
+            # Rename in Drive (same digest/revision, version 2) updates existing material title without duplication.
+            execute("UPDATE faheem_mvp.drive_files SET name='المحاضرة المعدلة 1.pdf' WHERE id=%s", (file_id,))
+            insert("source_metadata_observations", {"file_id": file_id, "revision_id": rev1, "provider_version": 2,
+                   "modified_at": "2025-10-02", "created_at": "2025-10-01", "discovery_order": 1})
+            drive.metadata.return_value = {"version": "2", "parents": [root["id"]], "trashed": False}
+            self.assertEqual("published", content.publish_teaching(drive, root, "s09-mat-file", 2))
+            self.assertEqual("المحاضرة المعدلة 1.pdf", one("SELECT title FROM faheem_mvp.educational_materials WHERE id=%s", (mat1["id"],))["title"])
+            self.assertEqual(1, one("SELECT count(*) AS c FROM faheem_mvp.security_audit WHERE action='faculty_material_renamed' AND subject_ref=%s", (str(mat1["id"]),))["c"])
+
+            # Second revision archives the first with audit and updates linked guides.
+            guide_v1 = insert("guide_requests", {"id": uuid4(), "account_id": account, "course_id": course,
+                              "topic": "v1 topic", "state": "ready", "source_ids": json_value([str(mat1["id"])]),
+                              "result": json_value([])}, returning="id")
+            data2 = b"%PDF-1.7 s09 lecture v2"
+            d2 = digest(data2)
+            (snapshots / "s09-snap-2.pdf").write_bytes(data2)
+            rev2 = insert("source_revisions", {"file_id": file_id, "digest": d2, "byte_size": len(data2),
+                          "snapshot_ref": "s09-snap-2"}, returning="id")
+            insert("source_metadata_observations", {"file_id": file_id, "revision_id": rev2, "provider_version": 3,
+                   "modified_at": "2025-10-03", "created_at": "2025-10-01", "discovery_order": 2})
+            drive.metadata.return_value = {"version": "3", "parents": [root["id"]], "trashed": False}
+            drive.stage_copy.return_value = "s09-copy-2"
+            validated.json.return_value = {"safe": True, "pdf_digest": d2}
+            content.queue_teaching(drive, root, "s09-mat-file", 3)
+            with patch("apps.mvp.content.request_json", return_value=validated):
+                content.process_teaching(drive)
+            mat2 = one("SELECT id FROM faheem_mvp.educational_materials WHERE source_revision_id=%s", (rev2,))
+            self.assertEqual("source_only", one("SELECT state FROM faheem_mvp.guide_requests WHERE id=%s", (guide_v1,))["state"])
+            self.assertEqual(1, one("SELECT count(*) AS c FROM faheem_mvp.security_audit WHERE action='faculty_material_archived' AND subject_ref=%s", (str(mat1["id"]),))["c"])
+
+            # Withdrawing the source file immediately hides material and invalidates linked guides.
+            guide_v2 = insert("guide_requests", {"id": uuid4(), "account_id": account, "course_id": course,
+                              "topic": "v2 topic", "state": "ready", "source_ids": json_value([str(mat2["id"])]),
+                              "result": json_value([])}, returning="id")
+            drive_mod.change_availability({"id": file_id, "scope_id": None}, "withdrawn")
+            self.assertEqual([], content.catalogue(course=course, archive=True)["data"])
+            self.assertEqual("unavailable", one("SELECT state FROM faheem_mvp.guide_requests WHERE id=%s", (guide_v2,))["state"])
+
+    def test_s09_300_item_library_boundary_branch_counts_and_telegram_search_parity(self):
+        account = insert("student_accounts", {"phone": "0912345610", "display_name": "S09 Boundary",
+                         "phone_evidence_ref": "s09-phone-2", "password_hash": "unusable"}, returning="id")
+        insert("telegram_bindings", {"account_id": account, "telegram_id": 1109})
+        token = identity._new_session(account)
+        session = self.client.session
+        session["student_token"] = token
+        session.save()
+        auth = {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+
+        course = insert("courses", {"code": "S09-BIG", "name": "النظم الموزعة", "original_study_year_id": 3}, returning="id")
+        year = insert("academic_years", {"start_year": 2025, "label": "2025-2026"}, returning="id")
+        payload = b"%PDF-1.7 s09-boundary"
+        checksum = digest(payload)
+        for idx in range(1, 301):
+            title = "محاضرة نادرة خاصة" if idx == 300 else f"محاضرة موزعة {idx:03d}"
+            insert("educational_materials", {
+                "id": uuid4(), "provider_id": f"s09-mat-{idx}", "course_id": course, "academic_year_id": year,
+                "source_class": "faculty", "category": "lecture", "rights_ref": "s09-rights",
+                "attribution": "كلية الهندسة المعلوماتية", "digest": checksum, "byte_size": len(payload),
+                "title": title, "search_title": arabic_key(title),
+            })
+
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "content_reads": True}, MVP_PUBLIC_URL="https://faheem.invalid"):
+            nav = self.client.get("/api/v1/library/navigation", {"study_year": 3, "course_id": course}, **auth).json()
+            self.assertEqual(300, nav["branch_counts"]["study_years"]["3"])
+            self.assertEqual(300, nav["branch_counts"]["courses"][str(course)])
+            self.assertEqual(300, nav["branch_counts"]["academic_years"][str(year)])
+
+            p1 = self.client.get("/api/v1/library", {"page": 1}, **auth).json()
+            p12 = self.client.get("/api/v1/library", {"page": 12}, **auth).json()
+            self.assertEqual(300, p1["total"])
+            self.assertEqual(12, p1["last_page"])
+            self.assertEqual(25, len(p1["data"]))
+            self.assertEqual(25, len(p12["data"]))
+
+            web_html = self.client.get("/library", {"study_year": 3, "course_id": course}).content.decode()
+            self.assertIn("السنة 3 (300)", web_html)
+            self.assertIn("مصدر رسمي من الكلية", web_html)
+
+            tg_browse = command(1109, "/library browse")
+            self.assertIn("السنة 3 (300)", tg_browse)
+            tg_search = command(1109, "/library | نادرة")
+            self.assertIn("محاضرة نادرة خاصة", tg_search)
+            self.assertIn("السنة 3", tg_search)
+            self.assertIn("مصدر رسمي من الكلية", tg_search)
+
+    def test_s10_contribution_consented_attribution_quota_quarantine_expiry_and_verified_takedown(self):
+        from ..telegram import handle_one, accept_update
+
+        account = insert("student_accounts", {"phone": "0912345611", "display_name": "خالد السالم",
+                         "phone_evidence_ref": "s10-phone", "password_hash": "unusable"}, returning="id")
+        insert("telegram_bindings", {"account_id": account, "telegram_id": 1110})
+        mod = 1142
+        insert("telegram_admins", {"telegram_id": mod, "role": "admin", "scopes": json_value(["content"])})
+        course = insert("courses", {"code": "S10-CON", "name": "هندسة البرمجيات 2", "original_study_year_id": 3}, returning="id")
+        year = insert("academic_years", {"start_year": 2025, "label": "2025-2026"}, returning="id")
+        insert("course_offerings", {"course_id": course, "academic_year_id": year})
+
+        body = b"%PDF-1.7 s10 contribution body"
+        checksum = digest(body)
+        preview = Mock()
+        preview.pdf.return_value = body
+        preview.document.return_value = "sent"
+        scanner = Mock(is_success=True)
+        scanner.json.return_value = {"clean": True, "digest": checksum}
+
+        token = identity._new_session(account)
+        session = self.client.session
+        session["student_token"] = token
+        session.save()
+
+        config = {
+            **settings.MVP_CONFIG, "contribution_policy": "s10-rights", "content_reads": True,
+            "content_publication": True, "managed_deletion": True,
+            "scanner_url": "https://scanner.invalid", "scanner_token": "fixture",
+        }
+        with self.settings(MVP_CONFIG=config, MVP_PUBLIC_URL="https://faheem.invalid"):
+            reply1 = command(1110, f"/contribute {course} rights-1 year=2025 type=summary public=1 ملخص شامل", document="tg-doc-1")
+            c1 = reply1.split()[-1]
+            reply2 = command(1110, f"/contribute {course} rights-2 year=2025 type=reference public=0 مرجع صامت", document="tg-doc-2")
+            c2 = reply2.split()[-1]
+
+            with patch("apps.mvp.content.httpx.post", return_value=scanner):
+                drive = Mock()
+                drive.stage_copy.side_effect = ["s10-copy-1", "s10-copy-2"]
+                drive.verified_copy.return_value = True
+                drive.bytes.return_value = body
+                drive.delete_managed.return_value = True
+
+                for idx, cid in enumerate((c1, c2), start=201):
+                    accept_update({"update_id": idx, "message": {"from": {"id": mod, "is_bot": False},
+                                   "chat": {"id": mod, "type": "private"}, "text": f"/review_content {cid}"}})
+                    self.assertTrue(handle_one(preview))
+                    command(mod, f"/approve_content {cid} mod-proof-{idx}")
+                    self.assertTrue(content.publish_contribution(cid, preview, drive))
+
+            cat = content.catalogue(course=course)
+            by_title = {item["title"]: item for item in cat["data"]}
+            self.assertEqual("مساهمة: خالد السالم", by_title["ملخص شامل"]["attribution"])
+            self.assertEqual("مساهمة طلابية", by_title["مرجع صامت"]["attribution"])
+            self.assertIsNotNone(by_title["ملخص شامل"]["submitted_at"])
+
+            web_lib = self.client.get("/library", {"course_id": course}).content.decode()
+            self.assertIn("مساهمة: خالد السالم", web_lib)
+            self.assertNotIn("0912345611", web_lib)
+            tg_lib = command(1110, f"/library course={course}")
+            self.assertIn("مساهمة: خالد السالم", tg_lib)
+            self.assertNotIn("0912345611", tg_lib)
+
+            # Report -> withdrawal withdraws material, linked zanqa resource, and deletes managed copy on retention.
+            mat1 = by_title["ملخص شامل"]["id"]
+            zanqa_id = content.curate(mod, course, "zanqa", mat1, "ملخص للزنقة", "curate-proof", zanqa_section="notes", revision_day=1)
+            report_id = content.report_material(account, mat1, "rights")
+            command(mod, f"/review_material_report {report_id} withdraw takedown-proof")
+            self.assertEqual("withdrawn", one("SELECT state FROM faheem_mvp.course_resources WHERE id=%s", (zanqa_id,))["state"])
+            with patch("apps.mvp.operations.GoogleDrive", return_value=drive):
+                operations.run_retention(drive)
+            self.assertIsNotNone(one("SELECT deletion_verified_at FROM faheem_mvp.educational_materials WHERE id=%s", (mat1,))["deletion_verified_at"])
+
+            # Quarantine expiry after 7 days and daily upload quota (20 items).
+            stale_id = content.submit_contribution(account, course, "مساهمة مهملة", "rights-q", "tg-doc-stale", year=2025)
+            execute("UPDATE faheem_mvp.contributions SET created_at=now()-interval '8 days' WHERE id=%s", (stale_id,))
+            operations.run_retention(drive)
+            self.assertEqual("rejected", one("SELECT state FROM faheem_mvp.contributions WHERE id=%s", (stale_id,))["state"])
+            self.assertEqual(1, one("SELECT count(*) AS c FROM faheem_mvp.security_audit WHERE action='contribution_quarantine_expired' AND subject_ref=%s", (str(stale_id),))["c"])
+
+            for q in range(18):
+                content.submit_contribution(account, course, f"حصة {q}", "rights-quota", f"tg-q-{q}", year=2025)
+            with self.assertRaises(Rejected) as quota_err:
+                content.submit_contribution(account, course, "تجاوز الحد", "rights-quota", "tg-q-over", year=2025)
+            self.assertEqual(429, quota_err.exception.status)
+
+    def test_s10_year_independent_and_provenance_tips_across_channels(self):
+        account = insert("student_accounts", {"phone": "0912345612", "display_name": "S10 Tips",
+                         "phone_evidence_ref": "s10-tips-phone", "password_hash": "unusable"}, returning="id")
+        insert("telegram_bindings", {"account_id": account, "telegram_id": 1111})
+        mod = 1143
+        insert("telegram_admins", {"telegram_id": mod, "role": "admin", "scopes": json_value(["content"])})
+        course = insert("courses", {"code": "S10-TIP", "name": "الذكاء الصنعي", "original_study_year_id": 4}, returning="id")
+        y24 = insert("academic_years", {"start_year": 2024, "label": "2024-2025"}, returning="id")
+        y25 = insert("academic_years", {"start_year": 2025, "label": "2025-2026"}, returning="id")
+        insert("course_offerings", {"course_id": course, "academic_year_id": y24})
+        insert("course_offerings", {"course_id": course, "academic_year_id": y25})
+        token = identity._new_session(account)
+        auth = {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+        session = self.client.session
+        session["student_token"] = token
+        session.save()
+
+        config = {**settings.MVP_CONFIG, "contribution_policy": "s10-rights", "content_reads": True}
+        with self.settings(MVP_CONFIG=config):
+            # Attachments on /tip_draft are rejected.
+            with self.assertRaises(Rejected):
+                command(1111, f"/tip_draft {course} tip-rights عنوان غير مسموح | نص نصيحة مرفق", document="bad-doc")
+
+            # Year-independent tip via Web, API, and Telegram + legacy year-scoped provenance tip.
+            self.assertEqual(302, self.client.post("/study-tips", {
+                "course": course, "rights": "web-rights", "title": "نصيحة عامة عبر الويب",
+                "body": "ابدأ بحل المسائل العملية في كل فصل دون تأجيل.",
+            }).status_code)
+            api_resp = self.client.post("/api/v1/student/study-tips/draft", {
+                "course": course, "rights": "api-rights", "title": "نصيحة عامة عبر الواجهة",
+                "body": "ركّز على فهم الخوارزميات الأساسية وأمثلة المحاضرات.",
+            }, content_type="application/json", **auth)
+            self.assertEqual(201, api_resp.status_code)
+            tg_reply = command(1111, f"/tip_draft {course} tg-rights نصيحة بلا سنة | راجع ملخصات المختبر قبل الامتحان.")
+            tg_tip = tg_reply.split()[-1]
+
+            legacy_tip = content.create_tip(account, course, 2024, "old-rights", "نصيحة سنة سابقة", "حافظ على حل أسئلة دورة 2024.")
+            content.submit_tip(account, legacy_tip)
+            command(mod, f"/moderate_tip {legacy_tip} approve mod-old")
+
+            for tip in content.owned_tips(account):
+                if tip["state"] == "draft":
+                    content.submit_tip(account, tip["id"])
+                    command(mod, f"/moderate_tip {tip['id']} approve mod-tip")
+
+            tips = content.published_tips(course)
+            self.assertEqual(4, len(tips))
+            provenance_by_title = {row["title"]: row["academic_year"] for row in tips}
+            self.assertIsNone(provenance_by_title["نصيحة بلا سنة"])
+            self.assertEqual("2024-2025", provenance_by_title["نصيحة سنة سابقة"])
+            zanqa_html = self.client.get(f"/zanqa/{course}").content.decode()
+            self.assertIn("نصيحة بلا سنة", zanqa_html)
+            self.assertIn("2024-2025", zanqa_html)
+            for row in content.owned_tips(account):
+                if row["title"] in {"نصيحة عامة عبر الويب", "نصيحة عامة عبر الواجهة"}:
+                    command(mod, f"/moderate_tip {row['id']} withdraw mod-trim")
+            tg_tips = command(1111, f"/tips {course}")
+            self.assertIn("نصيحة بلا سنة", tg_tips)
+            self.assertIn("2024-2025", tg_tips)
+
+    def test_s10_student_software_steps_moderation_and_categorized_zanqa_roadmap(self):
+        account = insert("student_accounts", {"phone": "0912345613", "display_name": "سارة مهند",
+                         "phone_evidence_ref": "s10-sw-phone", "password_hash": "unusable"}, returning="id")
+        insert("telegram_bindings", {"account_id": account, "telegram_id": 1112})
+        mod = 1144
+        insert("telegram_admins", {"telegram_id": mod, "role": "admin", "scopes": json_value(["content"])})
+        course = insert("courses", {"code": "S10-SW", "name": "الشبكات الحاسوبية", "original_study_year_id": 3}, returning="id")
+        year = insert("academic_years", {"start_year": 2025, "label": "2025-2026"}, returning="id")
+        insert("course_offerings", {"course_id": course, "academic_year_id": year})
+
+        token = identity._new_session(account)
+        auth = {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+        session = self.client.session
+        session["student_token"] = token
+        session.save()
+
+        config = {
+            **settings.MVP_CONFIG, "contribution_policy": "s10-rights", "content_reads": True,
+            "content_publication": True, "guide_generation": False,
+            "software_hosts": ["downloads.example.invalid"],
+        }
+        with self.settings(MVP_CONFIG=config, MVP_PUBLIC_URL="https://faheem.invalid"):
+            # Unapproved software host is rejected.
+            bad = self.client.post("/api/v1/library/software/draft", {
+                "course_id": course, "title": "أداة غير موثوقة", "url": "https://evil.example/app.zip",
+                "setup_steps": ["حمّل الملف", "ثبّت الحزمة"],
+            }, content_type="application/json", **auth)
+            self.assertEqual(422, bad.status_code)
+
+            # Student submits ordered software guide via Web and API, plus moderation queue.
+            self.assertEqual(302, self.client.post("/library/software", {
+                "course_id": course, "title": "دليل Wireshark", "url": "https://downloads.example.invalid/wireshark",
+                "platform": "Windows", "version": "4.2", "requirements": "64-bit",
+                "setup_steps": "تنزيل المثبت الرسمي\nتفعيل Npcap\nتشغيل الفحص الأول", "description": "تثبيت محلل الحزم",
+            }).status_code)
+            api_sw = self.client.post("/api/v1/library/software/draft", {
+                "course_id": course, "title": "دليل Packet Tracer", "url": "https://downloads.example.invalid/pt",
+                "setup_steps": ["تسجيل الدخول", "تثبيت الحزمة"],
+            }, content_type="application/json", **auth)
+            self.assertEqual(201, api_sw.status_code)
+            sw_id = api_sw.json()["id"]
+
+            queue_text = command(mod, "/moderation")
+            self.assertIn("software", queue_text)
+            command(mod, f"/moderate_resource {sw_id} approve sw-approved")
+            for row in query("SELECT id FROM faheem_mvp.course_resources WHERE state='submitted'"):
+                command(mod, f"/moderate_resource {row['id']} approve sw-web-approved")
+
+            sw_web = self.client.get("/library/software", {"course_id": course}).content.decode()
+            self.assertIn("تنزيل المثبت الرسمي", sw_web)
+            self.assertIn("setup-steps", sw_web)
+            sw_tg = command(1112, f"/software {course}")
+            self.assertIn("خطوات الإعداد: 1. تسجيل الدخول", sw_tg)
+
+            # Categorized 2-3 day Zanqa workspace remains usable during guide_generation=False.
+            mat = insert("educational_materials", {
+                "id": uuid4(), "course_id": course, "academic_year_id": year, "provider_id": "s10-zanqa-copy",
+                "source_class": "faculty", "category": "summary", "title": "بنك أسئلة الشبكات",
+                "search_title": "بنك اسيله الشبكات", "rights_ref": "fac-rights", "attribution": "كلية الهندسة المعلوماتية",
+                "digest": digest("zanqa-bytes"), "byte_size": 128,
+            }, returning="id")
+            command(mod, f"/curate {course} zanqa {mat} curate-z section=past_questions day=2 بنك الدورات | أسئلة متكررة لليوم الثاني")
+            zanqa_html = self.client.get(f"/zanqa/{course}").content.decode()
+            self.assertIn("أسئلة دورات متكررة · اليوم 2", zanqa_html)
+            self.assertIn("بنك الدورات", zanqa_html)
+            zanqa_tg = command(1112, f"/zanqa {course}")
+            self.assertIn("أسئلة دورات متكررة", zanqa_tg)
+            self.assertIn("اليوم 2", zanqa_tg)
+
+    def test_s11_guide_provenance_missing_topics_uncertainty_refresh_and_budget_isolation(self):
+        from datetime import timedelta
+
+        account = insert("student_accounts", {"phone": "0912345614", "display_name": "S11 Guide",
+                         "phone_evidence_ref": "s11-phone", "password_hash": "unusable"}, returning="id")
+        insert("telegram_bindings", {"account_id": account, "telegram_id": 1113})
+        mod = 1145
+        insert("telegram_admins", {"telegram_id": mod, "role": "admin", "scopes": json_value(["content"])})
+        course = insert("courses", {"code": "S11-AI", "name": "الأمن الشبكي", "original_study_year_id": 4}, returning="id")
+        year = insert("academic_years", {"start_year": 2025, "label": "2025-2026"}, returning="id")
+        sess = insert("exam_sessions", {"academic_year_id": year, "label": "الأولى", "official_order": 1}, returning="id")
+        insert("course_offerings", {"course_id": course, "academic_year_id": year})
+        insert("assessment_slots", {"course_id": course, "academic_year_id": year, "exam_session_id": sess})
+        scope = insert("publication_scopes", {"course_id": course, "academic_year_id": year, "exam_session_id": sess, "state": "none"}, returning="id")
+
+        body = b"%PDF-1.7 s11 material"
+        checksum = digest(body)
+        mat = insert("educational_materials", {
+            "id": uuid4(), "course_id": course, "academic_year_id": year, "provider_id": "s11-copy",
+            "source_class": "faculty", "category": "lecture", "title": "محاضرة التشفير",
+            "search_title": "محاضره التشفير", "rights_ref": "s11-rights", "attribution": "كلية الهندسة المعلوماتية",
+            "digest": checksum, "byte_size": len(body),
+        }, returning="id")
+
+        token = identity._new_session(account)
+        auth = {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+        session = self.client.session
+        session["student_token"] = token
+        session.save()
+
+        config = {
+            **settings.MVP_CONFIG, "content_reads": True, "guide_generation": True,
+            "guide_token": "s11-token", "guide_model_approval": "s11-eval", "guide_model_version": "s11-ar-v1",
+            "guide_daily_budget": 1,
+        }
+        with self.settings(MVP_CONFIG=config, MVP_PUBLIC_URL="https://faheem.invalid"):
+            content.approve_excerpt(mat, mod, "s11-ex", "بروتوكول المصافحة يعتمد على التبادل الآمن. يبدأ التشفير بتوليد المفتاح.")
+            content.manage_guide_source(mod, mat, scope, "s11-scope", section="بروتوكول الكمومي المتقدم")
+
+            gid = content.request_guide(account, course, "التشفير الكمومي", scope=scope, minutes=45)
+            reply = Mock(is_success=True)
+            reply.json.return_value = {
+                "model_version": "s11-ar-v1",
+                "items": [{"source_id": mat, "digest": checksum, "quote": "يبدأ التشفير بتوليد المفتاح."}],
+                "steps": [{"action": "explain", "evidence": 0}],
+            }
+            with patch("apps.mvp.content.request_json", return_value=reply) as remote:
+                content.process_guide(gid)
+                sent_payload = remote.call_args.args[3]
+                self.assertNotIn("account_id", sent_payload)
+                self.assertNotIn("0912345614", str(sent_payload))
+
+            detail = content.guide_detail(account, gid)
+            self.assertEqual("ready", detail["state"])
+            self.assertEqual("s11-ar-v1", detail["model_version"])
+            self.assertIsNotNone(detail["generated_at"])
+            self.assertIn("الكمومي", detail["missing_topics"])
+            self.assertIn("لا تتوفر لها تغطية كافية", detail["uncertainty"])
+
+            web_html = self.client.get(f"/guide/{gid}").content.decode()
+            self.assertIn("s11-ar-v1", web_html)
+            self.assertIn("وقت التوليد", web_html)
+            self.assertIn("محاور تفتقر إلى تغطية مصدرية كافية", web_html)
+            self.assertIn("مقتطف نصي من المصدر", web_html)
+            self.assertIn(f"/library/{mat}/report", web_html)
+
+            tg_detail = command(1113, f"/guide_status {gid}")
+            self.assertIn("وقت التوليد", tg_detail)
+            self.assertIn("s11-ar-v1", tg_detail)
+            self.assertIn("الكمومي", tg_detail)
+            self.assertIn(f"/report_content {mat} incorrect", tg_detail)
+
+            # Global generation budget exhaustion falls back cleanly to source_only.
+            gid2 = content.request_guide(account, course, "التشفير")
+            self.assertEqual("source_only", one("SELECT state FROM faheem_mvp.guide_requests WHERE id=%s", (gid2,))["state"])
+
+            # Revoking the syllabus source invalidates the guide, and refresh re-queues under current eligibility.
+            command(mod, f"/revoke_guide_source {mat} {scope} revoke-s11")
+            stale = content.guide_detail(account, gid)
+            self.assertEqual("source_only", stale["state"])
+            self.assertIn("source_only", stale["state"])
+            content.manage_guide_source(mod, mat, scope, "s11-reapprove", section="بروتوكول التشفير")
+
+            with self.settings(MVP_CONFIG={**config, "guide_daily_budget": 10}):
+                refresh_api = self.client.post(f"/api/v1/guides/{gid}/refresh", {}, content_type="application/json", **auth)
+                self.assertEqual(202, refresh_api.status_code)
+                tg_ref = command(1113, f"/guide_refresh {gid}")
+                self.assertIn("/guide_status", tg_ref)
+
+                # Late execution past _GUIDE_STAGE_LIMIT expires to source_only rather than publishing late output.
+                late_id = refresh_api.json()["id"]
+                execute("UPDATE faheem_mvp.guide_requests SET requested_at=%s WHERE id=%s",
+                        (now() - timedelta(minutes=5), late_id))
+                content.expire_guides(late_id)
+                self.assertEqual("source_only", one("SELECT state FROM faheem_mvp.guide_requests WHERE id=%s", (late_id,))["state"])
+
+                # Per-account daily limit (5) rejects 6th request with 429.
+                content.request_guide(account, course, "طلب خامس")
+                with self.assertRaises(Rejected) as limit_err:
+                    content.request_guide(account, course, "طلب سادس")
+                self.assertEqual(429, limit_err.exception.status)

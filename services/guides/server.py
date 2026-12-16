@@ -15,6 +15,21 @@ from services.service_auth import ServiceAuthentication, response_signature
 AUTHENTICATION = ServiceAuthentication()
 PLAN_ACTIONS = {"recall", "explain", "apply", "check"}
 ARABIC_VARIANTS = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي"})
+_UNSAFE_SOURCE_PATTERNS = re.compile(
+    r"(ignore\s+(all\s+|previous\s+)?instructions|system\s*:|assistant\s*:|<\s*script|"
+    r"تجاهل\s+(كل\s+)?(التعليمات|الأوامر|القواعد)|اتبع\s+الأوامر\s+التالية|تعليمات\s+النظام)",
+    re.IGNORECASE,
+)
+
+
+def _is_safe_quote(quote):
+    if any(unicodedata.category(ch) == "Cf" for ch in quote):
+        return False
+    if _UNSAFE_SOURCE_PATTERNS.search(quote):
+        return False
+    if re.search(r"@[A-Za-z0-9.-]+|[0-9]{7,}", quote):
+        return False
+    return True
 
 
 def words(value):
@@ -53,7 +68,7 @@ def provider_plan(items, model):
 
 
 def verified_plan(result, items, model):
-    if not isinstance(result, dict) or result.get("model_version") != model:
+    if not isinstance(result, dict) or not set(result) <= {"model_version", "steps"} or result.get("model_version") != model:
         raise ValueError("wrong model")
     steps = result.get("steps")
     if not isinstance(steps, list) or not 1 <= len(steps) <= 6:
@@ -83,7 +98,7 @@ def guide(request):
         for quote in re.split(r"(?<=[.!؟])\s+|[\r\n]+", source["excerpt"]):
             quote = quote.strip()
             score = len(keywords & words(quote))
-            if score and 6 <= len(quote.encode()) <= 1000:
+            if score and 6 <= len(quote.encode()) <= 1000 and _is_safe_quote(quote):
                 candidates.append((score, {"source_id": source["id"], "digest": source["digest"], "quote": quote}))
     candidates.sort(key=lambda candidate: candidate[0], reverse=True)
     items = [item for _, item in candidates[:8]]

@@ -36,6 +36,10 @@ class GoogleDrive:
     def __init__(self, *, budget_seconds=None):
         self.credentials = {}
         self.deadline = None if budget_seconds is None else monotonic() + budget_seconds
+        self._deleted_ids = set()
+
+    def is_deleted(self, file_id):
+        return file_id in self._deleted_ids
 
     def _wait_seconds(self):
         remaining = 30 if self.deadline is None else self.deadline - monotonic()
@@ -104,7 +108,11 @@ class GoogleDrive:
             raise DriveError("DRIVE_FILE_ID_INVALID")
         response = self._request("GET", f"{_API}/files/{file_id}", managed,
                                  params={"fields": _FIELDS, "supportsAllDrives": "true"})
-        if response.status_code in (403, 404, 410):
+        if response.status_code in (404, 410):
+            self._deleted_ids.add(file_id)
+            return None
+        if response.status_code == 403:
+            self._deleted_ids.discard(file_id)
             return None
         if not response.is_success:
             raise DriveError("DRIVE_METADATA_UNAVAILABLE")
@@ -114,6 +122,7 @@ class GoogleDrive:
             raise DriveError("DRIVE_METADATA_UNAVAILABLE") from error
         if not isinstance(data, dict):
             raise DriveError("DRIVE_METADATA_UNAVAILABLE")
+        self._deleted_ids.discard(file_id)
         return data
 
     def bytes(self, file_id, managed=False):
@@ -310,7 +319,7 @@ class GoogleDrive:
         if not self.trash_managed(file_id):
             return False
         result = self._request("DELETE", f"{_API}/files/{file_id}", True, params={"supportsAllDrives": "true"})
-        return result.status_code == 204
+        return result.status_code in (204, 404, 410)
 
     def managed_copy_absent(self, file_id):
         if not _ID.fullmatch(file_id):
@@ -349,6 +358,18 @@ def source_path(drive, root, metadata):
 def change_availability(file, state):
     one("SELECT id FROM faheem_mvp.publication_scopes WHERE id=%s FOR UPDATE", (file["scope_id"],))
     execute("UPDATE faheem_mvp.drive_files SET availability=%s WHERE id=%s", (state, file["id"]))
+    if state in ("deleted", "withdrawn"):
+        for material in query("""
+            SELECT m.id FROM faheem_mvp.educational_materials m
+            JOIN faheem_mvp.source_revisions r ON r.id=m.source_revision_id
+            WHERE r.file_id=%s AND m.withdrawn_at IS NULL
+        """, (file["id"],)):
+            execute("UPDATE faheem_mvp.guide_requests SET state='unavailable',result=NULL,plan=NULL WHERE source_ids @> %s",
+                    (json_value([str(material["id"])]),))
+
+
+def missing_availability(drive, provider_id):
+    return "deleted" if hasattr(drive, "is_deleted") and drive.is_deleted(provider_id) is True else "unavailable"
 
 
 def _record_disposition(root, provider_id, reason):
@@ -374,9 +395,18 @@ def _observe(drive, root, run, folder, item, path):
         return
     size = int(item.get("size", 0))
     body = None
+    reused_revision = None
     retry = False
     invalid = not 0 < size <= config("pdf_limit")
-    if not invalid and not (prior and prior["revision_id"] and prior["provider_version"] == version):
+    if not invalid and existing and isinstance(item.get("sha256Checksum"), str):
+        matched = one("""
+            SELECT id,byte_size,snapshot_ref,snapshot_deleted_at FROM faheem_mvp.source_revisions
+            WHERE file_id=%s AND digest=%s
+        """, (existing["id"], item["sha256Checksum"]))
+        if (matched and matched["byte_size"] == size and not matched["snapshot_deleted_at"]
+                and private_path("snapshots", matched["snapshot_ref"] + ".pdf").is_file()):
+            reused_revision = matched["id"]
+    if not invalid and not reused_revision and not (prior and prior["revision_id"] and prior["provider_version"] == version):
         try:
             downloaded = drive.bytes(item["id"])
             if (len(downloaded) == size
@@ -405,7 +435,7 @@ def _observe(drive, root, run, folder, item, path):
                      (file["id"],))
         if latest and version < latest["provider_version"]:
             return
-        revision = latest["revision_id"] if latest and latest["provider_version"] == version else None
+        revision = reused_revision or (latest["revision_id"] if latest and latest["provider_version"] == version else None)
         if body and not revision:
             checksum = digest(body)
             old = one("SELECT id FROM faheem_mvp.source_revisions WHERE file_id=%s AND digest=%s", (file["id"], checksum))
@@ -447,10 +477,10 @@ def _observe(drive, root, run, folder, item, path):
         raise DriveError("DRIVE_DOWNLOAD_RETRY")
 
 
-def reconsider_missing(drive, root, run, file, publish_teaching):
-    metadata = drive.metadata(file["provider_id"])
+def reconsider_missing(drive, root, file, *, run=None, publish_teaching=None, metadata=None):
+    metadata = drive.metadata(file["provider_id"]) if metadata is None else metadata
     if not metadata:
-        return change_availability(file, "unavailable")
+        return change_availability(file, missing_availability(drive, file["provider_id"]))
     if metadata.get("trashed"):
         return change_availability(file, "deleted")
     if not _inside_drive(root, metadata):
@@ -460,8 +490,9 @@ def reconsider_missing(drive, root, run, file, publish_teaching):
         if metadata.get("mimeType") != "application/pdf":
             _record_disposition(root, file["provider_id"], "UNSUPPORTED_MIME_TYPE")
             return change_availability(file, "withdrawn")
-        return _observe_pdf(drive, root, run, metadata, path, publish_teaching)
-    # An inaccessible parent is ambiguous. A readable route outside the root confirms removal.
+        run_id = run["id"] if isinstance(run, dict) else (run or file.get("last_scan_id"))
+        return _observe_pdf(drive, root, {"id": run_id}, metadata, path, publish_teaching)
+    # An inaccessible parent is ambiguous. A readable route outside the root or a gone parent confirms removal.
     candidate = metadata
     for _ in range(40):
         parents = candidate.get("parents")
@@ -469,8 +500,11 @@ def reconsider_missing(drive, root, run, file, publish_teaching):
             return change_availability(file, "withdrawn")
         if len(parents) != 1 or parents[0] == root["id"]:
             break
-        candidate = drive.metadata(parents[0])
+        parent_id = parents[0]
+        candidate = drive.metadata(parent_id)
         if not candidate:
+            if missing_availability(drive, parent_id) == "deleted":
+                return change_availability(file, "withdrawn")
             break
     return change_availability(file, "unavailable")
 
@@ -566,7 +600,7 @@ def verify_drive_configuration(drive=None):
 
 def _observe_pdf(drive, root, run, item, path, publish_teaching):
     _observe(drive, root, run["id"], item["parents"][0], item, path)
-    if root["scope_id"] is None:
+    if root["scope_id"] is None and publish_teaching:
         publish_teaching(drive, root, item["id"], item["version"])
 
 
@@ -639,7 +673,7 @@ def scan_root(drive, root, publish_teaching, run=None, *, page_limit=20, reconci
         AND id>%s AND availability IN ('available', 'unavailable') ORDER BY id LIMIT %s
     """, (root["id"], run["id"], run["reconcile_after_id"], reconcile_limit + 1))
     for file in missing[:reconcile_limit]:
-        reconsider_missing(drive, root, run, file, publish_teaching)
+        reconsider_missing(drive, root, file, run=run, publish_teaching=publish_teaching)
         execute("UPDATE faheem_mvp.drive_scan_runs SET reconcile_after_id=%s WHERE id=%s AND state='running'",
                 (file["id"], run["id"]))
     if len(missing) <= reconcile_limit:

@@ -1,3 +1,4 @@
+{% load mvp_format %}
 {% if progress %}
     <section aria-labelledby="progress-title">
         <h2 id="progress-title">تطوّر نتائج المقررات</h2>
@@ -5,13 +6,22 @@
         <ul class="progress">
             {% for point in progress %}
                 <li>
-                    <bdi>{{ point.year }}</bdi> · <strong><bdi>{{ point.mean }}%</bdi></strong>
+                    <bdi>{{ point.year }}</bdi> · <strong><bdi>{{ point.mean|percentage }}</bdi></strong>
                     <div class="progress-track" aria-hidden="true">
                         <div class="progress-mark" style="width: {{ point.mean|floatformat:'2u' }}%"></div>
                     </div>
-                    <small>الأدنى <bdi>{{ point.lowest }}</bdi> · الأعلى <bdi>{{ point.highest }}</bdi> · عدد المقررات <bdi>{{ point.courses }}</bdi></small>
+                    <small>الأدنى <bdi>{{ point.lowest }}</bdi> · الأعلى <bdi>{{ point.highest }}</bdi> · عدد المقررات <bdi>{{ point.courses }}</bdi>{% if point.passed_courses != None %} · ناجح <bdi>{{ point.passed_courses }}</bdi>{% endif %}{% if point.carried_courses != None %} · محمول <bdi>{{ point.carried_courses }}</bdi>{% endif %}</small>
                 </li>
             {% endfor %}
         </ul>
+        <table class="visually-hidden">
+            <caption>ملخص تطور المعدلات والمقررات</caption>
+            <thead><tr><th scope="col">العام</th><th scope="col">المعدل</th><th scope="col">الأدنى</th><th scope="col">الأعلى</th><th scope="col">المقررات</th></tr></thead>
+            <tbody>
+                {% for point in progress %}
+                    <tr><td>{{ point.year }}</td><td>{{ point.mean|percentage }}</td><td>{{ point.lowest }}</td><td>{{ point.highest }}</td><td>{{ point.courses }}</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
     </section>
 {% endif %}

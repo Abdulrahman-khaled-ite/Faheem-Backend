@@ -97,3 +97,28 @@ class OperationalVisibilityTest(PublicationFixture, TestCase):
         retained = operations.recovery_evidence("fixture-material")
         self.assertEqual(["material_withdrawn"], [row["action"] for row in retained])
         self.assertEqual("review-ticket", retained[0]["evidence_ref"])
+
+    def test_s12_isolation_permissions_ready_health_and_graceful_degradation(self):
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[5]
+        perms = (repo_root / "deploy" / "permissions.sql").read_text(encoding="utf-8")
+        self.assertIn("GRANT INSERT ON security_audit, outbox_events, telegram_updates TO faheem_web", perms)
+        self.assertNotIn("UPDATE ON security_audit", perms)
+        self.assertNotIn("DELETE ON security_audit", perms)
+
+        self.assertEqual(200, self.client.get("/up").status_code)
+        self.assertEqual(200, self.client.get("/api/v1/health/ready").status_code)
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "recovery_hold": True}):
+            self.assertEqual(200, self.client.get("/up").status_code)
+            self.assertEqual(503, self.client.get("/api/v1/health/ready").status_code)
+
+        self.observe("s12-degrade", 1)
+        job = self.prepare()
+        self.assertEqual("published", self.finish(job, [self.row(1, 77)]))
+        metrics = operations.operational_metrics()
+        for key in ("drive_sync_lag_last_day", "derived_state_stale_total", "outbox_pending_age_seconds",
+                    "operations_last_day", "open_incidents", "request_latency_last_hour"):
+            self.assertIn(key, metrics)
+        self.assertIn("mean_attempt_seconds_24h", metrics["operations_last_day"])
+        self.assertIn("rows_excluded_24h", metrics["operations_last_day"])

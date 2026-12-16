@@ -1,4 +1,5 @@
 <!doctype html>
+{% load mvp_format %}
 <html lang="ar-SY" dir="rtl">
 <head>
     <meta charset="utf-8">
@@ -27,7 +28,7 @@
     <header>
         <p>فهيم · كلية الهندسة المعلوماتية</p>
         <h1 id="report-title">{% if single %}إشعار نتيجة{% else %}كشف العلامات{% endif %}</h1>
-        <p>{{ report.record.official_name }}</p>
+        <p>{{ report.record.official_name }}{% if report.record.department %} · {{ report.record.department }}{% endif %}</p>
     </header>
     <main>
         <div class="actions"><a href="?pdf=1">تنزيل بصيغة PDF</a>
@@ -42,17 +43,31 @@
             <thead><tr><th scope="col">المقرر</th><th scope="col">العام الأكاديمي</th><th scope="col">الدورة</th><th scope="col">العلامة</th></tr></thead>
             <tbody>
                 {% for row in report.attempts %}
-                    <tr><td>{{ row.course }}</td><td><bdi>{{ row.academic_year }}</bdi></td>
+                    <tr><td>{{ row.course }}{% if row.study_year %} <small>· السنة {{ row.study_year }}</small>{% endif %}</td><td><bdi>{{ row.academic_year }}</bdi></td>
                         <td>{{ row.session }}</td><td><bdi>{{ row.final_mark|default_if_none:"قيد التحقق" }}</bdi>
                         {% if row.publication_version %}<small>· نشر الكلية {{ row.publication_version }} · <bdi>{{ row.result_published_at|date:"Y-m-d" }}</bdi></small>{% endif %}</td></tr>
                 {% endfor %}
             </tbody>
         </table>
-        {% if not single and report.evaluation.result.cumulative %}
-            <p>المعدل التراكمي <bdi>{{ report.evaluation.result.cumulative }}</bdi></p>
+        {% if not single and report.evaluation.result %}
+            {% if report.evaluation.result.cumulative != None %}
+                <p>المعدل التراكمي <bdi>{{ report.evaluation.result.cumulative|percentage }}</bdi></p>
+            {% elif report.evaluation.result.state == 'evaluated' %}
+                <p>المعدل التراكمي غير متاح</p>
+            {% endif %}
         {% endif %}
         {% if not single %}
             {% include 'mvp/progress.html' with progress=report.progress %}
+            {% if report.study_year_extrema %}
+                <section aria-labelledby="report-extrema-title">
+                    <h2 id="report-extrema-title">أعلى وأدنى علامة حسب السنة الدراسية</h2>
+                    <ul>
+                        {% for row in report.study_year_extrema %}
+                            <li><strong>السنة {{ row.study_year }}</strong> · الأعلى <bdi>{{ row.highest.mark }}</bdi> ({{ row.highest.courses|join:"، " }}) · الأدنى <bdi>{{ row.lowest.mark }}</bdi> ({{ row.lowest.courses|join:"، " }})</li>
+                        {% endfor %}
+                    </ul>
+                </section>
+            {% endif %}
             {% include 'mvp/academic_periods.html' with periods=report.academic_periods %}
         {% endif %}
     </main>

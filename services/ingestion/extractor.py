@@ -8,12 +8,13 @@ import pymupdf
 
 
 DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+ARABIC_VARIANTS = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي"})
 
 
 def text_key(value):
+    normalized = unicodedata.normalize("NFKC", value).translate(DIGITS).translate(ARABIC_VARIANTS).lower()
     return " ".join(
-        "".join(char for char in unicodedata.normalize("NFKC", value).translate(DIGITS)
-                if unicodedata.category(char) not in ("Mn", "Cf")).split()
+        "".join(char for char in normalized if char != "ـ" and unicodedata.category(char) not in ("Mn", "Cf")).split()
     )
 
 
@@ -42,7 +43,21 @@ def read_context(page, profile):
                            for key, field in fields.items()) else None
 
 
-def extract_rows(page, page_number, profile):
+def _is_repeated_header(exam, raw_name, final, final_header, profile_headers):
+    if re.fullmatch(r"[0-9]{1,32}", exam) or re.fullmatch(r"[0-9]{1,3}", final):
+        return False
+    if profile_headers:
+        expected_exam = text_key(profile_headers.get("exam_number", ""))
+        expected_name = text_key(profile_headers.get("name", ""))
+        expected_final = text_key(profile_headers.get("final", ""))
+        if ((not expected_exam or exam == expected_exam)
+                and (not expected_name or text_key(raw_name) == expected_name)
+                and (not expected_final or final == expected_final)):
+            return True
+    return bool(final_header and final == final_header and (exam or raw_name))
+
+
+def extract_rows(page, page_number, profile, *, stats=None):
     body = rectangle(profile["body"])
     columns = profile["columns"]
     required = {"exam_number", "name", "final"}
@@ -76,11 +91,17 @@ def extract_rows(page, page_number, profile):
             if any(left < x1 and x0 < right for left, right, _ in intervals):
                 bad_rows.add(start)
 
+    final_header = text_key(profile.get("context", {}).get("final_column", {}).get("text", ""))
+    profile_headers = profile.get("headers") if isinstance(profile.get("headers"), dict) else None
     for index in range(row_count):
         exam = text_key(" ".join(cells.get((index, "exam_number"), [])))
         raw_name = " ".join(cells.get((index, "name"), []))
         final = text_key(" ".join(cells.get((index, "final"), [])))
         if not (exam or raw_name or final or index in bad_rows):
+            continue
+        if index not in bad_rows and _is_repeated_header(exam, raw_name, final, final_header, profile_headers):
+            if stats is not None:
+                stats["repeated_headers"] += 1
             continue
         identity_readable = bool(re.fullmatch(r"[0-9]{1,32}", exam) and 1 <= len(raw_name) <= 250)
         state, mark = "unreadable", None
@@ -97,6 +118,9 @@ def extract_rows(page, page_number, profile):
                 value = text_key(" ".join(cells.get((index, column), [])))
                 if re.fullmatch(r"[0-9]{1,3}", value) and int(value) <= 100:
                     components[column] = int(value)
+        if stats is not None:
+            stats["rows_total"] += 1
+            stats[f"rows_{state}"] = stats.get(f"rows_{state}", 0) + 1
         yield {
             "row_ref": f"page:{page_number}/row:{index + 1}",
             "exam_number": exam if identity_readable else "", "raw_name": raw_name if identity_readable else "",
@@ -104,17 +128,48 @@ def extract_rows(page, page_number, profile):
         }
 
 
+def _blocked(manifest, *, pages_total, pages_checked, text_layer, failure_reason):
+    return {
+        **manifest,
+        "context_verified": False,
+        "rows": [],
+        "document_summary": {
+            "pages_total": pages_total,
+            "pages_checked": pages_checked,
+            "text_layer": text_layer,
+            "layout_id": None,
+            "failure_reason": failure_reason,
+            "rows_total": 0,
+            "rows_valid": 0,
+            "rows_blank": 0,
+            "rows_absent": 0,
+            "rows_unreadable": 0,
+            "repeated_headers": 0,
+        },
+    }
+
+
 def extract(manifest, profile, data):
     if not data.startswith(b"%PDF-") or hashlib.sha256(data).hexdigest() != manifest["pdf_digest"]:
         raise ValueError("ARTIFACT_INTEGRITY_FAILED")
     with pymupdf.open(stream=data, filetype="pdf") as document:
-        if document.is_repaired or document.is_encrypted or not 1 <= len(document) <= 150:
-            return {**manifest, "context_verified": False, "rows": []}
+        total = len(document)
+        if document.is_repaired or document.is_encrypted or not 1 <= total <= 150:
+            return _blocked(manifest, pages_total=total, pages_checked=0, text_layer=False,
+                            failure_reason="PDF_STRUCTURE_UNSUPPORTED")
+        if not any(page.get_text("words") for page in document):
+            return _blocked(manifest, pages_total=total, pages_checked=0, text_layer=False,
+                            failure_reason="IMAGE_ONLY_PDF_UNSUPPORTED")
         layouts = profile.get("layouts", {None: profile})
         if not isinstance(layouts, dict) or not 1 <= len(layouts) <= 8:
             raise ValueError("INVALID_PROFILE_LAYOUTS")
         candidates = [(key, layout, []) for key, layout in layouts.items()]
+        pages_checked = 0
         for page in document:
+            if not page.get_text("words"):
+                return _blocked(manifest, pages_total=total, pages_checked=pages_checked, text_layer=False,
+                                failure_reason="PAGE_TEXT_LAYER_MISSING")
+            pages_checked += 1
             matching = []
             for key, layout, pages in candidates:
                 context = read_context(page, layout)
@@ -123,15 +178,23 @@ def extract(manifest, profile, data):
                     matching.append((key, layout, pages))
             candidates = matching
             if not candidates:
-                return {**manifest, "context_verified": False, "rows": []}
+                return _blocked(manifest, pages_total=total, pages_checked=pages_checked, text_layer=True,
+                                failure_reason="CONTEXT_MISMATCH")
         if len(candidates) != 1:
-            return {**manifest, "context_verified": False, "rows": []}
+            return _blocked(manifest, pages_total=total, pages_checked=pages_checked, text_layer=True,
+                            failure_reason="AMBIGUOUS_LAYOUT")
         layout_id, selected, pages = candidates[0]
-        rows = [row for number, page in enumerate(document, start=1) for row in extract_rows(page, number, selected)]
+        stats = {"pages_total": total, "pages_checked": pages_checked, "text_layer": True,
+                 "layout_id": layout_id, "failure_reason": None,
+                 "rows_total": 0, "rows_valid": 0, "rows_blank": 0, "rows_absent": 0,
+                 "rows_unreadable": 0, "repeated_headers": 0}
+        rows = [row for number, page in enumerate(document, start=1)
+                for row in extract_rows(page, number, selected, stats=stats)]
         if len(rows) > 20000:
             raise ValueError("TOO_MANY_ROWS")
         selection = {"layout_id": layout_id} if layout_id is not None else {}
-        return {**manifest, **selection, "context_verified": True, "page_context": pages, "rows": rows}
+        return {**manifest, **selection, "context_verified": True, "page_context": pages,
+                "document_summary": stats, "rows": rows}
 
 
 def validate_teaching_pdf(expected_digest, data):

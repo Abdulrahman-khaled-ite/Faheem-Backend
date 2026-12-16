@@ -3,6 +3,7 @@
 {% block content %}
 <header class="page-heading"><p><a href="{% url 'student_library' %}">المكتبة</a></p><h1>برامج المقررات</h1></header>
 <section class="sheet" id="resource-results" aria-label="دليل برامج المقررات">
+    {% if submitted %}<p role="status">أُرسل دليل البرنامج للمراجعة البشرية.</p>{% endif %}
     <form method="get" action="{% url 'student_software' %}" class="resource-filter">
         <div>
             <label for="software-query">اسم البرنامج</label>
@@ -21,4 +22,29 @@
     </form>
     {% include "mvp/resource_list.html" with directory=True %}
 </section>
+{% if courses %}
+<section class="sheet" aria-label="اقتراح دليل برنامج">
+    <h2>إرسال دليل إعداد برنامج</h2>
+    <form method="post" action="{% url 'student_software' %}">
+        {% csrf_token %}
+        <label for="sw-course">المقرر</label>
+        <select id="sw-course" name="course_id" required>{% for c in courses %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}</select>
+        <label for="sw-title">اسم البرنامج / الدليل</label>
+        <input id="sw-title" name="title" minlength="3" maxlength="150" required>
+        <label for="sw-url">الرابط الرسمي المعتمد</label>
+        <input id="sw-url" name="url" type="url" maxlength="300" dir="ltr" required>
+        <label for="sw-platform">المنصّة</label>
+        <input id="sw-platform" name="platform" maxlength="100">
+        <label for="sw-version">الإصدار</label>
+        <input id="sw-version" name="version" maxlength="100" dir="ltr">
+        <label for="sw-req">المتطلبات</label>
+        <input id="sw-req" name="requirements" maxlength="500">
+        <label for="sw-steps">خطوات التثبيت المرتّبة (خطوة في كل سطر)</label>
+        <textarea id="sw-steps" name="setup_steps" rows="4" maxlength="3000" required></textarea>
+        <label for="sw-desc">وصف مختصر</label>
+        <input id="sw-desc" name="description" maxlength="500">
+        <button type="submit">إرسال للمراجعة</button>
+    </form>
+</section>
+{% endif %}
 {% endblock %}

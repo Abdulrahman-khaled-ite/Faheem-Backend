@@ -1,9 +1,12 @@
+import hmac
+import re
+
 from django.db import transaction
 
 from .admin_access import allows
 from .identity import EVIDENCE, audit
 from .publication import emit, invalidate, scope_fingerprint
-from .support import config, execute, insert, one, query, require
+from .support import arabic_key, config, execute, insert, one, query, require
 
 
 def _reconcile_overlap(actor, source, target, year, scope_ids, keep_exam, evidence):
@@ -133,6 +136,8 @@ def move_official_identity(actor, source, target, evidence, *, year=None, keep_e
             WHERE academic_record_id=%s AND ended_at IS NULL
         """, (target, evidence, source))
         execute("UPDATE faheem_mvp.record_claims SET state='rejected' WHERE record_id=%s AND state='pending'", (source,))
+        execute("UPDATE faheem_mvp.claim_candidates SET consumed_at=now() WHERE record_id=%s AND consumed_at IS NULL",
+                (source,))
         action = "official_identity_merged"
     for record in sorted([source, target]):
         invalidate(record)
@@ -143,3 +148,85 @@ def move_official_identity(actor, source, target, evidence, *, year=None, keep_e
     audit(action, actor, f"{source}/{target}" + (f"/{year}" if year else ""), evidence)
     revision = one("SELECT input_revision FROM faheem_mvp.derived_academic_states WHERE academic_record_id=%s", (source,))
     emit("OfficialIdentityReconciled", f"identity-repair:{source}:{revision['input_revision']}", {"record_ids": [source, target]})
+
+
+@transaction.atomic
+def stage_identity_intent(actor, job_id, row_ref, exam_number, university_id, official_name, evidence_ref,
+                          evidence_origin, *, department_code=None):
+    """Stage an evidence-backed identity resolution intent checked for independent corroboration."""
+    require(config("academic_claims") and allows(actor, "identity") and allows(actor, "operations"), 403)
+    require(isinstance(row_ref, str) and re.fullmatch(r"page:[1-9][0-9]{0,2}/row:[1-9][0-9]{0,2}", row_ref)
+            and isinstance(exam_number, str) and re.fullmatch(r"[0-9]{1,32}", exam_number)
+            and isinstance(university_id, str) and 1 <= len(university_id.strip()) <= 64
+            and isinstance(official_name, str) and 1 <= len(official_name.strip()) <= 250
+            and isinstance(evidence_ref, str) and EVIDENCE.fullmatch(evidence_ref)
+            and isinstance(evidence_origin, str) and re.fullmatch(r"[0-9a-f]{64}", evidence_origin), 422)
+    university_id = university_id.strip()
+    normalized = arabic_key(official_name)
+    require(bool(normalized), 422)
+    if department_code is not None:
+        require(one("SELECT 1 FROM faheem_mvp.departments WHERE code=%s", (department_code,)), 422, "DEPARTMENT_UNKNOWN")
+
+    job = one("""
+        SELECT j.id,j.scope_id,j.observation_id,r.digest AS source_digest,s.academic_year_id
+        FROM faheem_mvp.processing_jobs j
+        JOIN faheem_mvp.source_revisions r ON r.id=j.revision_id
+        JOIN faheem_mvp.publication_scopes s ON s.id=j.scope_id
+        WHERE j.id=%s FOR UPDATE OF j
+    """, (job_id,))
+    require(job, 404)
+    require(not hmac.compare_digest(evidence_origin, job["source_digest"]), 409, "CORROBORATION_ORIGIN_NOT_INDEPENDENT")
+
+    row = one("""
+        SELECT attempt,evidence_key,disposition,reviewed_at FROM faheem_mvp.processing_row_evidence
+        WHERE job_id=%s AND row_ref=%s ORDER BY attempt DESC LIMIT 1 FOR UPDATE
+    """, (job_id, row_ref))
+    require(row and row["disposition"] in {"unknown_exam_number", "identity_mismatch"} and row["reviewed_at"] is None, 409)
+
+    require(not one("""
+        SELECT 1 FROM faheem_mvp.retired_yearly_exam_identities WHERE academic_year_id=%s AND exam_number=%s
+    """, (job["academic_year_id"], exam_number)), 409, "RETIRED_ANNUAL_NUMBER_REQUIRES_REVIEW")
+
+    existing_year = one("""
+        SELECT academic_record_id,evidence_origin FROM faheem_mvp.yearly_exam_identities
+        WHERE academic_year_id=%s AND exam_number=%s
+    """, (job["academic_year_id"], exam_number))
+    existing_record = one("""
+        SELECT id,normalized_name,provenance,replaced_by FROM faheem_mvp.academic_records
+        WHERE university_id=%s FOR UPDATE
+    """, (university_id,))
+    if existing_record:
+        require(existing_record["provenance"] == "faculty" and existing_record["replaced_by"] is None
+                and existing_record["normalized_name"] == normalized, 409, "OFFICIAL_RECORD_CONFLICT")
+    if existing_year:
+        require(not existing_year["evidence_origin"]
+                or not hmac.compare_digest(existing_year["evidence_origin"], evidence_origin),
+                409, "CORROBORATION_ORIGIN_NOT_INDEPENDENT")
+        require(existing_record and existing_year["academic_record_id"] == existing_record["id"],
+                409, "ANNUAL_NUMBER_CONFLICT")
+
+    conflicting_origin = one("""
+        SELECT 1 FROM faheem_mvp.official_identity_intents
+        WHERE evidence_origin=%s AND (
+            (observation_id=%s AND row_ref=%s AND (university_id<>%s OR lower(official_name)<>lower(%s)))
+            OR (exam_number=%s AND university_id<>%s)
+        )
+    """, (evidence_origin, job["observation_id"], row_ref, university_id, official_name.strip(),
+          exam_number, university_id))
+    require(not conflicting_origin, 409, "CORROBORATION_ORIGIN_NOT_INDEPENDENT")
+
+    execute("""
+        INSERT INTO faheem_mvp.official_identity_intents
+            (observation_id,row_ref,exam_number,university_id,official_name,department_code,
+             evidence_ref,evidence_origin,approved_by)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON CONFLICT (observation_id,row_ref) DO NOTHING
+    """, (job["observation_id"], row_ref, exam_number, university_id, official_name.strip(),
+          department_code, evidence_ref, evidence_origin, actor))
+    require(execute("""
+        UPDATE faheem_mvp.processing_row_evidence
+        SET reviewed_at=now(),reviewed_by=%s,review_ref=%s,resolution='identity_intent_staged'
+        WHERE job_id=%s AND attempt=%s AND evidence_key=%s AND reviewed_at IS NULL
+    """, (actor, evidence_ref, job_id, row["attempt"], row["evidence_key"])), 409)
+    audit("official_identity_intent_staged", actor, f"{job_id}/{row_ref}", evidence_ref)
+    return {"observation_id": job["observation_id"], "row_ref": row_ref}

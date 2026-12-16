@@ -18,7 +18,7 @@ def _restored_snapshots():
         FROM faheem_mvp.source_revisions r
         WHERE EXISTS (SELECT 1 FROM faheem_mvp.current_grades g WHERE g.source_revision_id=r.id)
            OR EXISTS (SELECT 1 FROM faheem_mvp.processing_jobs j WHERE j.revision_id=r.id
-                      AND j.state IN ('queued','running','paused','waiting_source'))
+                      AND j.state IN ('queued','running','paused','waiting_source','extracting'))
            OR EXISTS (
                SELECT 1 FROM faheem_mvp.faculty_material_jobs j
                JOIN faheem_mvp.source_metadata_observations o ON o.id=j.observation_id
@@ -148,10 +148,12 @@ def prepare_restore(expected, *, drive=None, queue=None):
         reset_requests = execute("""
             UPDATE faheem_mvp.password_reset_requests SET encrypted_phone=NULL,settled_at=now() WHERE settled_at IS NULL
         """)
+        revoked_callbacks = execute("DELETE FROM faheem_mvp.telegram_callbacks WHERE consumed_at IS NULL")
         interrupted = _settle_interrupted_deliveries()
     return {"checkpoint_verified": True, "private_snapshots": snapshots, "managed_copies": copies,
             "deleted_copies_verified_absent": deleted_copies, "restored_tombstones_purged": purged,
             "projections_rebuilt": projections, "interrupted_deliveries_marked_unknown": interrupted,
             "restored_claim_codes_revoked": revoked_claim_codes,
+            "restored_callbacks_revoked": revoked_callbacks,
             "queued_reset_requests_discarded": reset_requests,
             "post_recovery_checkpoint": checkpoint(), "recovery_hold": True}

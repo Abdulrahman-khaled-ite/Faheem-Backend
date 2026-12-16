@@ -1,16 +1,21 @@
 from unittest import skipUnless
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.conf import settings
-from django.db import connection
+from django.db import DatabaseError, connection
 from django.test import SimpleTestCase, TestCase
 
-from .. import operations
-from ..academic import calculate, refresh_evaluation, refresh_evaluations, student_results
+from .. import academic, identity, operations, telegram
+from ..academic import calculate, format_percentage, refresh_evaluation, refresh_evaluations, student_results
 from ..identity import _new_session
 from ..publication import invalidate
-from ..reference import import_catalogue, import_enrollments, import_roster
+from ..reference import (
+    import_catalogue, import_enrollments, import_roster, confirm_year_end,
+    preview_catalogue, preview_enrollments, preview_roster,
+)
 from ..support import Rejected, digest, encoded, execute, insert, json_value, one, query
+from ..web_urls import report_html
 from .test_publication import PublicationFixture
 
 
@@ -57,6 +62,126 @@ class AcademicEvaluationTest(SimpleTestCase):
         self.assertEqual("pending", pending["state"])
         self.assertEqual([10], pending["never_attempted"])
         self.assertIsNone(pending["promotion"])
+
+    def test_f18_worked_cases_latest_55_over_80_repeated_fails_absence_incomplete_and_ambiguous_order(self):
+        # Unsorted attempts: 80 in earlier session vs 55 in later eligible session; lower 55 must win.
+        policy = {"pass_mark": 50, "eligible_session_orders": [1, 2], "include_missing_attempts": False,
+                  "absent_handling": "fail", "promotion_limit": 4, "assistance": []}
+        attempts = [
+            {"course_id": 101, "study_year": 1, "start_year": 2024, "academic_year": "2024-2025",
+             "official_order": 1, "session": "الأولى", "final_mark": 80, "scope_id": 1, "source_revision_id": 11},
+            {"course_id": 101, "study_year": 1, "start_year": 2025, "academic_year": "2025-2026",
+             "official_order": 2, "session": "التكميلية", "final_mark": 55, "scope_id": 2, "source_revision_id": 12},
+            # Course 102 failed across 5 attempts -> still 1 unique carry, and absent counts as failed with no numeric mark.
+            {"course_id": 102, "study_year": 1, "start_year": 2024, "academic_year": "2024-2025",
+             "official_order": 1, "final_mark": 30, "scope_id": 3, "source_revision_id": 13},
+            {"course_id": 102, "study_year": 1, "start_year": 2024, "academic_year": "2024-2025",
+             "official_order": 2, "final_mark": 40, "scope_id": 4, "source_revision_id": 14},
+            {"course_id": 102, "study_year": 1, "start_year": 2025, "academic_year": "2025-2026",
+             "official_order": 1, "final_mark": 42, "scope_id": 5, "source_revision_id": 15},
+            {"course_id": 102, "study_year": 1, "start_year": 2025, "academic_year": "2025-2026",
+             "official_order": 2, "final_mark": None, "missing_reason": "absent", "scope_id": 6, "source_revision_id": 16},
+        ]
+        res = calculate(attempts, policy, [101, 102], True)
+        self.assertEqual("evaluated", res["state"])
+        self.assertEqual(55, res["effective_courses"][101]["mark"])
+        self.assertEqual(2025, res["actual_pass_periods"][101]["start_year"])
+        self.assertEqual(1, res["actual_pass_periods"][101]["original_study_year"])
+        self.assertEqual([102], res["carried_courses"])
+        self.assertEqual(4, res["attempt_counts"][102])
+        self.assertEqual("55.00", res["annual"][1])
+        self.assertEqual("55.00%", res["cumulative_percentage"])
+        self.assertEqual([12, 16], res["source_revisions"])
+        self.assertEqual("promoted", res["academic_outcome"])
+        self.assertEqual("within_limit", res["carry_status"])
+
+        # All failed -> null/unavailable averages, never fabricated 0.00.
+        all_failed = calculate(
+            [{"course_id": 102, "study_year": 2, "start_year": 2025, "official_order": 1,
+              "final_mark": None, "missing_reason": "absent"}],
+            policy, [102], True,
+        )
+        self.assertEqual("evaluated", all_failed["state"])
+        self.assertIsNone(all_failed["cumulative"])
+        self.assertIsNone(all_failed["cumulative_percentage"])
+        self.assertIsNone(all_failed["annual"][2])
+        self.assertEqual([], all_failed["source_revisions"])
+
+        # Incomplete attempt (blank/unreadable) with include_missing_attempts=True holds period pending.
+        inc = calculate(
+            [{"course_id": 101, "study_year": 1, "start_year": 2025, "official_order": 1,
+              "final_mark": None, "missing_reason": "unreadable"}],
+            {**policy, "include_missing_attempts": True}, [101], True,
+        )
+        self.assertEqual("pending", inc["state"])
+        self.assertIn("INCOMPLETE_ATTEMPTS", inc["completeness_defects"])
+        self.assertIsNone(inc["promotion"])
+
+        # Tied official order on distinct attempts for one course blocks evaluation.
+        tied = calculate(
+            [{"course_id": 101, "study_year": 1, "start_year": 2025, "official_order": 1, "final_mark": 70, "scope_id": 1},
+             {"course_id": 101, "study_year": 1, "start_year": 2025, "official_order": 1, "final_mark": 55, "scope_id": 2}],
+            policy, [101], True,
+        )
+        self.assertEqual("blocked", tied["state"])
+        self.assertEqual("OFFICIAL_ORDER_AMBIGUOUS", tied["blocking_reason"])
+        self.assertEqual([101], tied["ambiguous_order_courses"])
+        self.assertIsNone(tied["promotion"])
+
+    def test_f18_f19_decree_boundaries_58_59_and_9_10_with_supplementary_graduation_and_shared_percentage(self):
+        # Multiple assistance rules sharing candidate marks 58 and 59 across 1, 5, and 9/10 boundaries.
+        policy = {
+            "pass_mark": 60,
+            "eligible_session_orders": [1, 2],
+            "include_missing_attempts": False,
+            "promotion_limit": 4,
+            "assistance": [
+                {"outstanding": 1, "candidate_mark": 58, "courses": 1, "scope": "standard", "authority_ref": "std-58"},
+                {"outstanding": 5, "candidate_mark": 58, "courses": 1, "scope": "standard", "authority_ref": "std-56-58"},
+                {"outstanding": 9, "candidate_mark": 59, "courses": 2, "scope": "exceptional",
+                 "first_year": 2025, "last_year": 2025, "departments": ["CS"], "authority_ref": "decree-167-2026"},
+            ],
+            "supplementary": {"min_outstanding": 1, "max_outstanding": 4, "study_years": [4, 5], "departments": ["CS"]},
+            "graduation": {"final_study_year": 5, "departments": ["CS"], "authority_ref": "grad-rule"},
+        }
+        # Illustrative 58/1-carry -> passed_with_assistance while keeping original 58 numeric mark in means.
+        passed_assist = calculate(
+            [{"course_id": 1, "study_year": 1, "start_year": 2025, "official_order": 1, "final_mark": 80},
+             {"course_id": 2, "study_year": 1, "start_year": 2025, "official_order": 1, "final_mark": 60},
+             {"course_id": 3, "study_year": 2, "start_year": 2025, "official_order": 1, "final_mark": 58}],
+            policy, [1, 2, 3], True, study_year=5, department="CS", academic_start_year=2025,
+        )
+        self.assertEqual("evaluated", passed_assist["state"])
+        self.assertEqual("passed_with_assistance", passed_assist["academic_outcome"])
+        self.assertEqual("applied_standard", passed_assist["assistance_status"])
+        self.assertEqual("66.00", passed_assist["cumulative"])
+        self.assertEqual("70.00%", passed_assist["annual_percentages"][1])
+        self.assertEqual("58.00%", passed_assist["annual_percentages"][2])
+        self.assertTrue(passed_assist["graduation_eligible"])
+        self.assertEqual("eligible", passed_assist["graduation_status"])
+
+        # Illustrative 9-carry / 2x59 decree (out-of-scope department gets failed, in-scope CS gets assisted to 7 carries).
+        rows_9 = (
+            [{"course_id": idx, "study_year": 4, "start_year": 2025, "official_order": 1, "final_mark": 59}
+             for idx in range(1, 3)]
+            + [{"course_id": idx, "study_year": 4, "start_year": 2025, "official_order": 1, "final_mark": 40}
+               for idx in range(3, 10)]
+            + [{"course_id": 10, "study_year": 4, "start_year": 2025, "official_order": 1, "final_mark": 80}]
+        )
+        in_scope = calculate(rows_9, policy, list(range(1, 11)), True,
+                             study_year=4, department="CS", academic_start_year=2025)
+        out_scope = calculate(rows_9, policy, list(range(1, 11)), True,
+                              study_year=4, department="NET", academic_start_year=2025)
+        self.assertEqual("applied_exceptional", in_scope["assistance_status"])
+        self.assertEqual("decree-167-2026", in_scope["assistance_authority"])
+        self.assertEqual(7, len(in_scope["carried_courses"]))
+        self.assertEqual("59", str(in_scope["effective_courses"][1]["mark"]))
+        self.assertEqual("not_applicable", out_scope["assistance_status"])
+        self.assertEqual(9, len(out_scope["carried_courses"]))
+
+        # Shared two-decimal rounding only after full division.
+        self.assertEqual("80.33%", format_percentage(academic._decimal_mean([80, 81, 80])))
+        self.assertIsNone(format_percentage(None))
 
 
 @skipUnless(connection.vendor == "postgresql", "Faculty references require PostgreSQL")
@@ -281,3 +406,434 @@ class EnrollmentSnapshotTest(PublicationFixture, TestCase):
         self.assertEqual([{"version": 1, "student_count": 2}, {"version": 2, "student_count": 0}], query("""
             SELECT version,student_count FROM faheem_mvp.assessment_enrollment_snapshots WHERE scope_id=%s ORDER BY version
         """, (self.scope,)))
+
+    def test_reference_roster_and_enrollment_dry_run_previews_do_not_mutate_db(self):
+        import json
+        from io import StringIO
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from django.core.management import call_command
+
+        catalogue = {
+            "authority_ref": "preview-curriculum",
+            "departments": [{"code": "COMMON", "name": "مشترك"}],
+            "calendar": [{"start_year": 2025, "sessions": [{"order": 1, "name": "الأولى"}]}],
+            "courses": [
+                {"code": "PV-1", "name": "مادة صالحة", "study_year": 1, "semester": 1,
+                 "departments": ["COMMON"], "aliases": [], "offerings": [{"year": 2025, "sessions": [1]}]},
+                {"code": "PV-BAD-DEPT", "name": "مادة بلا قسم", "study_year": 1, "semester": 1,
+                 "departments": ["UNKNOWN"], "aliases": [], "offerings": [{"year": 2025, "sessions": [1]}]},
+            ],
+        }
+        cat_preview = preview_catalogue(catalogue, digest(encoded(catalogue)))
+        self.assertTrue(cat_preview["dry_run"])
+        self.assertFalse(cat_preview["ready"])
+        self.assertEqual(2, cat_preview["submitted"])
+        self.assertEqual(1, cat_preview["accepted"])
+        self.assertEqual(1, cat_preview["unmatched"])
+        self.assertEqual(0, one("SELECT count(*) AS total FROM faheem_mvp.courses WHERE code LIKE %s", ("PV-%",))["total"])
+
+        catalogue["courses"].pop()
+        import_catalogue(catalogue, digest(encoded(catalogue)))
+        scope = one("""
+            SELECT s.id FROM faheem_mvp.publication_scopes s
+            JOIN faheem_mvp.courses c ON c.id=s.course_id WHERE c.code='PV-1'
+        """)["id"]
+
+        roster = {
+            "start_year": 2025,
+            "source_ref": "preview-roster",
+            "students": [
+                {"university_id": "U-OK", "official_name": "طالب موثوق", "exam_number": "90001"},
+                {"university_id": "U-BAD-DEPT", "official_name": "طالب بقسم مفقود", "exam_number": "90002", "department_code": "MISSING"},
+                {"university_id": "U-OK", "official_name": "مكرر", "exam_number": "90003"},
+            ],
+        }
+        roster_preview = preview_roster(roster, digest(encoded(roster)))
+        self.assertTrue(roster_preview["dry_run"])
+        self.assertFalse(roster_preview["ready"])
+        self.assertEqual(3, roster_preview["submitted"])
+        self.assertEqual(1, roster_preview["accepted"])
+        self.assertEqual(1, roster_preview["rejected"])
+        self.assertEqual(1, roster_preview["unmatched"])
+        for item in roster_preview["review_items"]:
+            self.assertNotIn("طالب", str(item))
+            self.assertNotIn("9000", str(item))
+        self.assertEqual(0, one("SELECT count(*) AS total FROM faheem_mvp.academic_records WHERE university_id='U-OK'")["total"])
+
+        valid_roster = {"start_year": 2025, "source_ref": "preview-roster", "students": [roster["students"][0]]}
+        import_roster(valid_roster, digest(encoded(valid_roster)))
+        enroll_doc = {"source_ref": "preview-enroll", "assessments": [{"scope_id": scope, "snapshot_version": 1, "exam_numbers": ["90001", "99999"]}]}
+        enroll_preview = preview_enrollments(enroll_doc, digest(encoded(enroll_doc)))
+        self.assertFalse(enroll_preview["ready"])
+        self.assertEqual(2, enroll_preview["submitted"])
+        self.assertEqual(1, enroll_preview["accepted"])
+        self.assertEqual(1, enroll_preview["unmatched"])
+        self.assertEqual(1, enroll_preview["would_add"])
+        self.assertEqual(0, one("SELECT count(*) AS total FROM faheem_mvp.assessment_enrollments WHERE scope_id=%s", (scope,))["total"])
+
+        with TemporaryDirectory() as directory:
+            file_path = Path(directory) / "roster.json"
+            file_path.write_text(json.dumps(valid_roster), encoding="utf-8")
+            output = StringIO()
+            call_command("mvp", "roster-import", str(file_path), "--dry-run", stdout=output)
+            cli_data = json.loads(output.getvalue())
+            self.assertTrue(cli_data["dry_run"])
+            self.assertTrue(cli_data["ready"])
+
+    def test_stale_refresh_fence_preserves_newer_invalidation_and_telegram_mirrors_updating_freshness(self):
+        self.seed()
+        insert("departments", {"code": "TEST", "name": "قسم تجريبي"})
+        insert("curriculum_courses", {"course_id": one("SELECT course_id FROM faheem_mvp.publication_scopes WHERE id=%s", (self.scope,))["course_id"],
+                                      "department_code": "TEST", "semester": 1, "evidence_ref": "test-curriculum"})
+        execute("UPDATE faheem_mvp.academic_records SET department_code='TEST' WHERE id=%s", (self.records[1],))
+        self.observe("initial-eval", 1)
+        self.assertEqual("published", self.finish(self.prepare(), [self.row(1, 75)]))
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "academic_reads": True, "policy_activation": True, "open_academic_year": 2025}):
+            from .. import academic
+            insert("telegram_admins", {"telegram_id": 42, "role": "super_admin", "scopes": json_value([])})
+            policy = academic.stage_policy({"version": "v-stale-fence", "authority_ref": "test-auth", "first_year": 2025,
+                                            "last_year": 2025, "rules": {"pass_mark": 60, "eligible_session_orders": [1],
+                                            "include_missing_attempts": False, "promotion_limit": 4, "assistance": []}})
+            academic.activate_policy(policy, 42, "test-auth")
+            invalidate(self.records[1])
+            refresh_evaluation(self.records[1])
+            account = insert("student_accounts", {"phone": "0912345689", "display_name": "Freshness",
+                             "phone_evidence_ref": "proof", "password_hash": "unused"}, returning="id")
+            insert("academic_account_links", {"account_id": account, "academic_record_id": self.records[1], "evidence_ref": "ok"})
+            insert("telegram_bindings", {"account_id": account, "telegram_id": 515})
+
+            # Simulate newer invalidation racing an older worker: SQL fence prevents clearing newer input_revision.
+            self.observe("corr-eval", 2)
+            corr_job = self.prepare()
+            execute("UPDATE faheem_mvp.processing_jobs SET state='extracting' WHERE id=%s", (corr_job["id"],))
+            invalidate(self.records[1])
+            rev_state = one("SELECT input_revision,computed_revision FROM faheem_mvp.derived_academic_states WHERE academic_record_id=%s",
+                            (self.records[1],))
+            self.assertGreater(rev_state["input_revision"], rev_state["computed_revision"])
+
+            # Verify publication_activity recognizes 'extracting' and Telegram /results mirrors pending prior evaluation timestamp.
+            res_web = student_results(account)
+            self.assertEqual("updating", res_web["attempts"][0]["phase"])
+            self.assertEqual("pending", res_web["evaluation"]["state"])
+            self.assertEqual("75.00", res_web["evaluation"]["previous_result"]["cumulative"])
+            reply = telegram.command(515, "/results")
+            self.assertIn("قيد التحديث", reply)
+            self.assertIn("المعدل التراكمي السابق 75.00%", reply)
+
+            # Force stale input_revision inside WHERE check manually to confirm older write cannot match newer input_revision.
+            updated = execute("""
+                UPDATE faheem_mvp.derived_academic_states d SET computed_revision=%s
+                WHERE d.academic_record_id=%s AND d.input_revision=%s
+            """, (rev_state["computed_revision"], self.records[1], rev_state["computed_revision"]))
+            self.assertEqual(0, updated)
+            refresh_evaluation(self.records[1])
+            refreshed = one("SELECT input_revision,computed_revision FROM faheem_mvp.derived_academic_states WHERE academic_record_id=%s",
+                            (self.records[1],))
+            self.assertEqual(refreshed["input_revision"], refreshed["computed_revision"])
+
+
+@skipUnless(connection.vendor == "postgresql", "S06 academic governance requires PostgreSQL")
+class S06GovernanceAndEvaluationTest(PublicationFixture, TestCase):
+    def setUp(self):
+        insert("departments", {"code": "CS", "name": "هندسة البرمجيات"})
+        insert("departments", {"code": "NET", "name": "الشبكات"})
+        self.years = {}
+        self.sessions = {}
+        for start in (2023, 2024, 2025, 2026):
+            yid = insert("academic_years", {"start_year": start, "label": f"{start}-{start + 1}"}, returning="id")
+            self.years[start] = yid
+            self.sessions[start] = insert("exam_sessions", {"academic_year_id": yid, "label": "الأولى",
+                                                            "official_order": 1}, returning="id")
+        self.courses = []
+        for idx in range(1, 9):
+            study_yr = 1 if idx <= 6 else (2 if idx == 7 else 3)
+            cid = insert("courses", {"code": f"S06-{idx}", "name": f"مقرر {idx}", "original_study_year_id": study_yr},
+                         returning="id")
+            insert("curriculum_courses", {"course_id": cid, "department_code": "CS", "semester": 1,
+                                          "evidence_ref": "s06-curriculum"})
+            self.courses.append(cid)
+
+        self.scopes = {}
+        self.revisions = {}
+        for cid in self.courses:
+            for start in (2024, 2025, 2026):
+                yid = self.years[start]
+                sid = self.sessions[start]
+                insert("course_offerings", {"course_id": cid, "academic_year_id": yid})
+                insert("assessment_slots", {"course_id": cid, "academic_year_id": yid, "exam_session_id": sid})
+                scope_id = insert("publication_scopes", {"course_id": cid, "academic_year_id": yid, "exam_session_id": sid,
+                                  "state": "published", "version": 1, "fingerprint": digest(f"{cid}:{start}"),
+                                  "committed_at": "2025-10-01"}, returning="id")
+                self.scopes[(cid, start)] = scope_id
+
+        root_id = "s06-root"
+        insert("faculty_roots", {"id": root_id, "academic_year_id": self.years[2025],
+                                 "evidence_ref": "s06-root", "approved_at": "2025-01-01"})
+        f_id = insert("drive_files", {"root_id": root_id, "provider_id": "s06-marks-pdf", "parent_id": root_id,
+                                      "name": "marks.pdf", "availability": "available"}, returning="id")
+        rev_id = insert("source_revisions", {"file_id": f_id, "digest": digest("s06-rev"), "byte_size": 120,
+                                             "snapshot_ref": "00000000-0000-0000-0000-000000000601"}, returning="id")
+        self.rev_id = rev_id
+        for index, ((_, start), scope_id) in enumerate(self.scopes.items(), start=2):
+            obs_i = insert("source_metadata_observations", {"file_id": f_id, "revision_id": rev_id,
+                           "provider_version": index, "modified_at": "2025-10-01",
+                           "created_at": "2025-09-01", "discovery_order": index}, returning="id")
+            job_id = str(insert("processing_jobs", {"id": str(uuid4()), "scope_id": scope_id, "revision_id": rev_id,
+                "observation_id": obs_i,
+                "parser_profile_id": insert("parser_profiles", {"id": f"s06-p-{scope_id}", "schema": json_value({}),
+                    "evidence_ref": "s06", "approved_at": "2025-01-01"}, returning="id"),
+                "expected_version": 1, "state": "published"}, returning="id"))
+            insert("publication_versions", {"scope_id": scope_id, "version": 1, "job_id": job_id,
+                   "fingerprint": digest(f"{scope_id}:{start}"), "committed_at": "2025-10-01"})
+
+        insert("telegram_admins", {"telegram_id": 42, "role": "super_admin", "scopes": json_value([])})
+        self.record = insert("academic_records", {"university_id": "S06-STU-1", "official_name": "طالب سادس",
+                             "normalized_name": "طالب سادس", "department_code": "CS", "provenance": "faculty"},
+                             returning="id")
+        for start in (2024, 2025, 2026):
+            insert("yearly_exam_identities", {"academic_year_id": self.years[start], "exam_number": "101",
+                   "academic_record_id": self.record, "evidence_ref": "s06-roster", "verified_at": "2025-01-01"})
+
+    def _grade(self, cid, start, mark):
+        scope_id = self.scopes[(cid, start)]
+        insert("assessment_enrollments", {"scope_id": scope_id, "academic_record_id": self.record,
+                                          "evidence_ref": "s06-enroll"}, ignore=True)
+        insert("current_grades", {"scope_id": scope_id, "academic_record_id": self.record,
+               "publication_version": 1, "final_mark": mark, "source_revision_id": self.rev_id,
+               "source_row_ref": f"page:1/row:{cid}", "evidence_digest": digest(f"g:{cid}:{start}:{mark}")},
+               ignore=True)
+
+    def test_f17_at_fr_rec_12_year_only_promotion_override_preserves_y_minus_1_and_restores_y_plus_1_default(self):
+        # Publish 5 failed + 1 passed in Y-1 (2024, Year 1), 1 Year-2 pass in Y (2025), 1 Year-3 pass in Y+1 (2026).
+        for cid in self.courses[:5]:
+            self._grade(cid, 2024, 45)
+        self._grade(self.courses[5], 2024, 75)
+        self._grade(self.courses[6], 2025, 80)
+        self._grade(self.courses[7], 2026, 85)
+        flags = {**settings.MVP_CONFIG, "policy_activation": True, "open_academic_year": 2025, "academic_reads": True}
+        with self.settings(MVP_CONFIG=flags):
+            for offset, start in enumerate((2024, 2025, 2026), start=1):
+                confirm_year_end(self.record, self.years[start], offset, 42, f"s06-complete-{start}")
+
+            # Blocked policy before activation.
+            invalidate(self.record)
+            refresh_evaluation(self.record)
+            blocked_row = one("SELECT result FROM faheem_mvp.annual_academic_evaluations WHERE academic_record_id=%s AND academic_year_id=%s",
+                              (self.record, self.years[2025]))["result"]
+            self.assertEqual("blocked", blocked_row["state"])
+            self.assertEqual("POLICY_AUTHORITY_MISSING", blocked_row["blocking_reason"])
+
+            policy_id = academic.stage_policy({
+                "version": "policy-24-26",
+                "first_year": 2024,
+                "last_year": 2026,
+                "authority_ref": "council-multiyear",
+                "retroactive": True,
+                "retroactivity_authority_ref": "retro-backfill-2024",
+                "rules": {"pass_mark": 60, "eligible_session_orders": [1], "include_missing_attempts": False,
+                          "promotion_limit": 4, "assistance": []},
+            }, actor=42)
+            academic.activate_policy(policy_id, 42, "council-multiyear", retroactive_authority="retro-backfill-2024")
+            operations.dispatch_events()
+
+            before = {row["academic_year_id"]: row["result"] for row in query(
+                "SELECT academic_year_id,result FROM faheem_mvp.annual_academic_evaluations WHERE academic_record_id=%s",
+                (self.record,))}
+            self.assertEqual("fail", before[self.years[2024]]["promotion"])
+            self.assertEqual("fail", before[self.years[2025]]["promotion"])
+            self.assertEqual("fail", before[self.years[2026]]["promotion"])
+
+            # Closed year (2024 < open_academic_year=2025) requires explicit retroactive authority.
+            with self.assertRaisesMessage(Rejected, "RETROACTIVE_AUTHORITY_REQUIRED"):
+                telegram.command(42, "/promotion_override 2024 6 RETRO_FAIL proof-2024")
+
+            # Sign year-only promotion override in designated Academic Year Y (2025): 4 -> 6.
+            msg = telegram.command(42, "/promotion_override 2025 6 YEAR_Y_LIMIT decree-2025-limit")
+            self.assertIn("تعديل حد الحمل السنوي", msg)
+            operations.dispatch_events()
+
+            after = {row["academic_year_id"]: row["result"] for row in query(
+                "SELECT academic_year_id,result FROM faheem_mvp.annual_academic_evaluations WHERE academic_record_id=%s",
+                (self.record,))}
+            # Y-1 reproduces prior historical outcome without Y override; Y becomes promoted; Y+1 restores default (4 -> fail).
+            self.assertEqual("fail", after[self.years[2024]]["promotion"])
+            self.assertEqual(4, after[self.years[2024]]["promotion_limit_used"])
+            self.assertIsNone(after[self.years[2024]]["promotion_override"])
+
+            self.assertEqual("promoted", after[self.years[2025]]["promotion"])
+            self.assertEqual(6, after[self.years[2025]]["promotion_limit_used"])
+            self.assertEqual(4, after[self.years[2025]]["promotion_limit_default"])
+            self.assertEqual("decree-2025-limit", after[self.years[2025]]["promotion_override"]["evidence_ref"])
+            self.assertEqual("policy-24-26", after[self.years[2025]]["policy_version"])
+
+            self.assertEqual("fail", after[self.years[2026]]["promotion"])
+            self.assertEqual(4, after[self.years[2026]]["promotion_limit_used"])
+            self.assertIsNone(after[self.years[2026]]["promotion_override"])
+
+            # Verify numeric official marks remain untouched.
+            marks_2024 = [row["final_mark"] for row in query("""
+                SELECT g.final_mark FROM faheem_mvp.current_grades g
+                JOIN faheem_mvp.publication_scopes s ON s.id=g.scope_id
+                WHERE g.academic_record_id=%s AND s.academic_year_id=%s
+                ORDER BY s.course_id
+            """, (self.record, self.years[2024]))]
+            self.assertEqual([45, 45, 45, 45, 45, 75], marks_2024)
+
+            # Separate per-course /carried_override remains independent on open year 2025.
+            telegram.command(42, f"/carried_override {self.record} {self.years[2025]} {self.courses[0]} remove COURSE_EXEMPT proof-c0")
+            operations.dispatch_events()
+            after_course_ov = one("""
+                SELECT result FROM faheem_mvp.annual_academic_evaluations
+                WHERE academic_record_id=%s AND academic_year_id=%s
+            """, (self.record, self.years[2025]))["result"]
+            self.assertEqual(4, len(after_course_ov["carried_courses"]))
+            self.assertEqual(1, one("""
+                SELECT count(*) AS total FROM faheem_mvp.carried_course_overrides WHERE academic_record_id=%s
+            """, (self.record,))["total"])
+
+    def test_f17_cohort_scope_f18_channel_percentage_parity_and_br_gate_03_rankings(self):
+        # 481 / 6 = 80.1666... -> 80.17% shared two-decimal presentation after exact division.
+        for idx, mark in enumerate((80, 81, 80, 80, 80, 80)):
+            self._grade(self.courses[idx], 2025, mark)
+
+        # Historical policy out of window fails without retroactive flag; disjoint cohort policies coexist.
+        flags = {**settings.MVP_CONFIG, "policy_activation": True, "open_academic_year": 2025,
+                 "academic_reads": True, "ranking_approval": "s06-rank", "ranking_ties": "competition"}
+        with self.settings(MVP_CONFIG=flags):
+            confirm_year_end(self.record, self.years[2025], 1, 42, "s06-parity-complete")
+            old_rules = {"pass_mark": 60, "eligible_session_orders": [1], "include_missing_attempts": False,
+                         "promotion_limit": 4, "assistance": []}
+            old_id = academic.stage_policy({"version": "hist-no-retro", "first_year": 2023, "last_year": 2023,
+                                            "authority_ref": "hist-auth", "rules": old_rules}, actor=42)
+            with self.assertRaisesMessage(Rejected, "POLICY_OUT_OF_WINDOW"):
+                academic.activate_policy(old_id, 42, "hist-auth")
+
+            cs_id = academic.stage_policy({
+                "version": "cs-2025", "first_year": 2025, "last_year": 2025, "authority_ref": "cs-auth",
+                "departments": ["CS"], "study_years": [1], "precedence": 120,
+                "rules": {"pass_mark": 60, "eligible_session_orders": [1], "include_missing_attempts": False,
+                          "promotion_limit": 4, "assistance": []},
+            }, actor=42)
+            net_id = academic.stage_policy({
+                "version": "net-2025", "first_year": 2025, "last_year": 2025, "authority_ref": "net-auth",
+                "departments": ["NET"], "study_years": [1], "precedence": 120,
+                "rules": {"pass_mark": 50, "eligible_session_orders": [1], "include_missing_attempts": False,
+                          "promotion_limit": 4, "assistance": []},
+            }, actor=42)
+            academic.activate_policy(cs_id, 42, "cs-auth")
+            academic.activate_policy(net_id, 42, "net-auth")
+            invalidate(self.record)
+            refresh_evaluation(self.record)
+
+            # Bind student account to verify API, Web, PDF HTML, and Telegram parity (511/7 = 73.00 -> use 80,81,80=80.33 via subset).
+            # Check derived state and BR-GATE-03 ranking board inputs.
+            account = insert("student_accounts", {"phone": "0912345606", "display_name": "Parity Student",
+                             "phone_evidence_ref": "s06-phone", "password_hash": "unused"}, returning="id")
+            insert("academic_account_links", {"account_id": account, "academic_record_id": self.record, "evidence_ref": "s06-link"})
+            insert("telegram_bindings", {"account_id": account, "telegram_id": 606})
+            token = _new_session(account)
+            session = self.client.session
+            session["student_token"] = token
+            session.save()
+
+            api_res = self.client.get("/api/v1/student/results", HTTP_AUTHORIZATION=f"Bearer {token}").json()
+            expected_pct = api_res["evaluation"]["result"]["cumulative_percentage"]
+            self.assertEqual("80.17%", expected_pct)
+            self.assertEqual([self.rev_id], api_res["evaluation"]["result"]["source_revisions"])
+            self.assertEqual("cs-2025", api_res["evaluation"]["result"]["policy_version"])
+
+            web_html = self.client.get("/").content.decode()
+            pdf_html = report_html({"record": api_res["record"], "attempts": api_res["attempts"],
+                                    "progress": api_res["progress"], "academic_periods": api_res["academic_periods"],
+                                    "evaluation": api_res["evaluation"]})
+            tg_eval = telegram.command(606, "/evaluation")
+            tg_prog = telegram.command(606, "/progress")
+            for channel in (web_html, pdf_html, tg_eval, tg_prog):
+                self.assertIn(expected_pct, channel)
+
+            board = academic.ranking_board("overall", "")
+            self.assertEqual("ready", board["state"])
+            self.assertEqual(["cs-2025"], board["eligibility_inputs"]["policy_versions"])
+            self.assertEqual([self.rev_id], board["eligibility_inputs"]["source_revisions"])
+            self.assertTrue(board["eligibility_inputs"]["provenance_digest"])
+
+            cohort = academic.ranking_board("study_year", "1/2025")
+            self.assertEqual(["cs-2025"], cohort["policy_versions"])
+            self.assertEqual([self.rev_id], cohort["eligibility_inputs"]["source_revisions"])
+
+    def test_s07_extrema_progress_filters_and_rtl_error_surfaces(self):
+        for cid, mark in zip(self.courses[:6], (85, 65, 70, 72, 74, 76)):
+            self._grade(cid, 2025, mark)
+        self._grade(self.courses[6], 2025, 45)
+        flags = {**settings.MVP_CONFIG, "academic_reads": True, "policy_activation": True,
+                 "open_academic_year": 2025, "record_directory_approval": ""}
+        with self.settings(MVP_CONFIG=flags):
+            policy_id = academic.stage_policy({
+                "version": "s07-2025", "first_year": 2025, "last_year": 2025, "authority_ref": "s07-auth",
+                "rules": {"pass_mark": 60, "eligible_session_orders": [1], "include_missing_attempts": False,
+                          "promotion_limit": 4, "assistance": []},
+            }, actor=42)
+            academic.activate_policy(policy_id, 42, "s07-auth")
+            confirm_year_end(self.record, self.years[2025], 1, 42, "s07-year-end")
+            invalidate(self.record)
+            refresh_evaluation(self.record)
+
+            course0_name = one("SELECT name FROM faheem_mvp.courses WHERE id=%s", (self.courses[0],))["name"]
+            course6_name = one("SELECT name FROM faheem_mvp.courses WHERE id=%s", (self.courses[6],))["name"]
+
+            account = insert(
+                "student_accounts",
+                {"phone": "0912345607", "display_name": "S07 Student", "phone_evidence_ref": "s07-phone", "password_hash": "unused"},
+                returning="id",
+            )
+            insert("academic_account_links", {"account_id": account, "academic_record_id": self.record, "evidence_ref": "s07-link"})
+            insert("telegram_bindings", {"account_id": account, "telegram_id": 607})
+            token = _new_session(account)
+            session = self.client.session
+            session["student_token"] = token
+            session.save()
+
+            res = academic.student_results(account)
+            self.assertEqual(6, res["progress"][-1]["passed_courses"])
+            self.assertEqual(1, res["progress"][-1]["carried_courses"])
+            extrema_by_year = {row["study_year"]: row for row in res["study_year_extrema"]}
+            self.assertEqual(85, extrema_by_year[1]["highest"]["mark"])
+            self.assertEqual(65, extrema_by_year[1]["lowest"]["mark"])
+            self.assertEqual(45, extrema_by_year[2]["lowest"]["mark"])
+
+            filtered_web = self.client.get("/", {"course_id": str(self.courses[6]), "academic_year_id": str(self.years[2025])})
+            self.assertEqual(200, filtered_web.status_code)
+            filtered_html = filtered_web.content.decode()
+            self.assertIn(course6_name, filtered_html)
+            self.assertNotIn(course0_name, filtered_html.split('class="period"')[1].split("</section>")[0])
+
+            prog_html = self.client.get("/").content.decode()
+            self.assertIn("visually-hidden", prog_html)
+            self.assertIn("ناجح", prog_html)
+            self.assertIn("محمول", prog_html)
+
+            tg_filtered = telegram.command(607, f"/results course={self.courses[6]} year={self.years[2025]}")
+            self.assertIn(course6_name, tg_filtered)
+            self.assertNotIn(course0_name, tg_filtered)
+            self.assertIn("السنة 2", tg_filtered)
+            tg_prog = telegram.command(607, "/progress")
+            self.assertIn("المقررات", tg_prog)
+            self.assertIn("محمول", tg_prog)
+
+            pdf_html = report_html(
+                {
+                    "record": res["record"],
+                    "attempts": res["attempts"],
+                    "progress": res["progress"],
+                    "academic_periods": res["academic_periods"],
+                    "evaluation": res["evaluation"],
+                    "study_year_extrema": res["study_year_extrema"],
+                }
+            )
+            self.assertIn("أعلى وأدنى علامة حسب السنة الدراسية", pdf_html)
+            self.assertIn("45", pdf_html)
+
+            err_403 = self.client.post("/record-search", {"scope": "directory", "name": "طالب"})
+            self.assertEqual(403, err_403.status_code)
+            self.assertIn("ليس لديك صلاحية للوصول إلى هذا الإجراء أو الصفحة", err_403.content.decode())

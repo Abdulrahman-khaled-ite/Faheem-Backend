@@ -30,14 +30,27 @@ _ELIGIBLE = """m.withdrawn_at IS NULL AND NOT EXISTS (
     AND (NOT root.active OR f.availability IN ('deleted', 'withdrawn'))
 )"""
 
-_VISIBLE_RESOURCE = f"""r.approved_at IS NOT NULL AND r.withdrawn_at IS NULL AND (
+_VISIBLE_RESOURCE = f"""r.state='published' AND r.approved_at IS NOT NULL AND r.withdrawn_at IS NULL AND (
     (r.kind='software' AND faheem_mvp.software_link_host(r.url)=ANY(%s::text[]))
     OR (r.kind='zanqa' AND m.course_id=r.course_id AND m.archived_at IS NULL AND {_ELIGIBLE})
 )"""
 RESOURCE_MAX_PAGE = 1000
 
+ZANQA_SECTIONS = {
+    "experiences": "تجارب الطلاب",
+    "notes": "ملخصات مركّزة",
+    "key_files": "ملفات أساسية",
+    "past_questions": "أسئلة دورات متكررة",
+    "concepts": "مفاهيم أساسية",
+}
+
 MATERIAL_TYPES = {
     "lecture": "محاضرة", "slides": "شرائح", "exercise": "تمارين", "reference": "مرجع", "summary": "ملخّص",
+}
+
+SOURCE_CLASSES = {
+    "faculty": "مصدر رسمي من الكلية",
+    "contribution": "مساهمة طلابية",
 }
 
 _STUDY_ACTIONS = {
@@ -77,8 +90,12 @@ def catalogue(course=None, academic_year=None, study_year=None, search="", page=
     rows = student_query(f"""
         WITH eligible AS (
             SELECT m.id,m.course_id,m.title,m.category,m.source_class,m.attribution,m.published_at,m.archived_at,
-                   c.name AS course,c.original_study_year_id AS study_year,y.label AS academic_year,y.start_year
-            {base}
+                   c.name AS course,c.original_study_year_id AS study_year,y.label AS academic_year,y.start_year,
+                   contrib.created_at AS submitted_at
+            FROM faheem_mvp.educational_materials m JOIN faheem_mvp.courses c ON c.id=m.course_id
+            LEFT JOIN faheem_mvp.academic_years y ON y.id=m.academic_year_id
+            LEFT JOIN faheem_mvp.contributions contrib ON contrib.material_id=m.id
+            WHERE {base.split(' WHERE ', 1)[1]}
         ), page AS (
             SELECT * FROM eligible ORDER BY {order} LIMIT %s OFFSET %s
         )
@@ -101,15 +118,26 @@ def library_navigation(study_year=None, *, course=None, academic_year=None, arch
     require(semester is None or semester in (1, 2), 422)
     shared = {"archive": archive, "category": category, "department": department, "semester": semester}
     year_root, year_params = _library_filter(**shared)
-    study_years = query("SELECT DISTINCT c.original_study_year_id AS id " + year_root + " ORDER BY id", year_params)
+    sy_rows = query("SELECT c.original_study_year_id AS id,count(m.id) AS total " + year_root
+                    + " GROUP BY c.original_study_year_id ORDER BY id", year_params)
     course_root, course_params = _library_filter(study_year=study_year, academic_year=academic_year, **shared)
-    courses = query("SELECT DISTINCT c.id,c.name,c.original_study_year_id AS study_year " + course_root +
-                    " ORDER BY study_year,c.name,c.id LIMIT 500", course_params)
+    course_rows = query("SELECT c.id,c.name,c.original_study_year_id AS study_year,count(m.id) AS total " + course_root
+                        + " GROUP BY c.id,c.name,c.original_study_year_id ORDER BY study_year,c.name,c.id LIMIT 500", course_params)
     calendar_root, calendar_params = _library_filter(course=course, study_year=study_year, **shared)
-    years = query("SELECT DISTINCT y.id,y.label,y.start_year " + calendar_root +
-                  " AND y.id IS NOT NULL ORDER BY y.start_year DESC LIMIT 100", calendar_params)
+    yr_rows = query("SELECT y.id,y.label,y.start_year,count(m.id) AS total " + calendar_root
+                    + " AND y.id IS NOT NULL GROUP BY y.id,y.label,y.start_year ORDER BY y.start_year DESC LIMIT 100", calendar_params)
     departments = query("SELECT code,name FROM faheem_mvp.departments ORDER BY name,code")
-    return {"study_years": study_years, "courses": courses, "academic_years": years, "departments": departments}
+    return {
+        "study_years": [{"id": row["id"]} for row in sy_rows],
+        "courses": [{"id": row["id"], "name": row["name"], "study_year": row["study_year"]} for row in course_rows],
+        "academic_years": [{"id": row["id"], "label": row["label"], "start_year": row["start_year"]} for row in yr_rows],
+        "departments": departments,
+        "branch_counts": {
+            "study_years": {str(row["id"]): row["total"] for row in sy_rows},
+            "courses": {str(row["id"]): row["total"] for row in course_rows},
+            "academic_years": {str(row["id"]): row["total"] for row in yr_rows},
+        },
+    }
 
 
 def _material(material_id):
@@ -156,17 +184,20 @@ def resources(course=None, kind=None, *, academic_year=None, search="", page=1, 
     pattern = "%" + re.sub(r"([\\%_])", r"\\\1", search) + "%"
     rows = query(f"""
         SELECT r.id,r.kind,r.title,r.description,r.url,r.material_id,m.source_class,c.name AS course,r.course_id,
-               r.software_platform,r.software_version,r.software_requirements,faheem_mvp.software_link_host(r.url) AS software_host,
-               m.attribution,y.label AS academic_year
+               r.software_platform,r.software_version,r.software_requirements,r.setup_steps,r.zanqa_section,r.revision_day,
+               faheem_mvp.software_link_host(r.url) AS software_host,
+               m.attribution,y.label AS academic_year,att_m.id AS attachment_material_id
         FROM faheem_mvp.course_resources r JOIN faheem_mvp.courses c ON c.id=r.course_id
         LEFT JOIN faheem_mvp.educational_materials m ON m.id=r.material_id
         LEFT JOIN faheem_mvp.academic_years y ON y.id=m.academic_year_id
+        LEFT JOIN faheem_mvp.contributions att ON att.id=r.software_attachment_id
+        LEFT JOIN faheem_mvp.educational_materials att_m ON att_m.id=att.material_id AND att_m.withdrawn_at IS NULL
         WHERE (%s::bigint IS NULL OR r.course_id=%s) AND (%s::text IS NULL OR r.kind=%s)
-        AND (%s::bigint IS NULL OR r.kind='software' OR m.academic_year_id=%s)
+        AND (%s::bigint IS NULL OR (r.kind='software' AND (r.academic_year_id IS NULL OR r.academic_year_id=%s)) OR m.academic_year_id=%s)
         AND (%s='' OR r.title ILIKE %s OR r.description ILIKE %s OR c.name ILIKE %s)
         AND {_VISIBLE_RESOURCE}
-        ORDER BY r.kind,r.title,r.id LIMIT %s OFFSET %s
-    """, (course, course, kind, kind, academic_year, academic_year, search, pattern, pattern, pattern,
+        ORDER BY r.revision_day NULLS LAST,r.kind,r.title,r.id LIMIT %s OFFSET %s
+    """, (course, course, kind, kind, academic_year, academic_year, academic_year, search, pattern, pattern, pattern,
           _software_hosts(), page_size + 1, (page - 1) * page_size))
     return _resource_navigation(rows, page, page_size)
 
@@ -220,10 +251,18 @@ def publish_teaching(drive, root, provider_id, version):
     """, (provider_id, root["id"], version))
     if not row:
         return "superseded"
-    existing = one("SELECT id,provider_id,archived_at,withdrawn_at FROM faheem_mvp.educational_materials WHERE source_revision_id=%s",
+    existing = one("SELECT id,provider_id,title,archived_at,withdrawn_at FROM faheem_mvp.educational_materials WHERE source_revision_id=%s",
                    (row["id"],))
-    if existing and (existing["withdrawn_at"] or not existing["archived_at"]):
-        return "superseded" if existing["withdrawn_at"] else "published"
+    if existing and existing["withdrawn_at"]:
+        return "superseded"
+    if existing and not existing["archived_at"]:
+        if existing["title"] != row["name"]:
+            execute("""
+                UPDATE faheem_mvp.educational_materials SET title=%s,search_title=%s
+                WHERE id=%s AND withdrawn_at IS NULL
+            """, (row["name"], arabic_key(row["name"]), existing["id"]))
+            audit("faculty_material_renamed", None, existing["id"], teaching["rights_ref"])
+        return "published"
     path = private_path("snapshots", row["snapshot_ref"] + ".pdf")
     metadata = drive.metadata(provider_id)
     if not path.is_file() or not metadata or str(metadata.get("version")) != str(version) or not check_placement(drive, root["id"], metadata):
@@ -261,15 +300,20 @@ def publish_teaching(drive, root, provider_id, version):
             return "superseded"
         if existing:
             if not execute("""
-                UPDATE faheem_mvp.educational_materials SET archived_at=NULL WHERE id=%s AND withdrawn_at IS NULL
-            """, (existing["id"],)):
+                UPDATE faheem_mvp.educational_materials SET archived_at=NULL,title=%s,search_title=%s
+                WHERE id=%s AND withdrawn_at IS NULL
+            """, (row["name"], arabic_key(row["name"]), existing["id"])):
                 return "superseded"
-        elif not insert("educational_materials", {"id": uuid4(), "course_id": teaching["course_id"],
-            "academic_year_id": root["academic_year_id"], "source_revision_id": row["id"], "provider_id": provider,
-            "source_class": "faculty", "category": teaching["category"], "rights_ref": teaching["rights_ref"],
-            "title": row["name"], "search_title": arabic_key(row["name"]), "attribution": "كلية الهندسة المعلوماتية",
-            "digest": row["digest"], "byte_size": row["byte_size"]}, ignore=True):
-            return "published"
+            audit("faculty_material_published", None, existing["id"], teaching["rights_ref"])
+        else:
+            material_id = uuid4()
+            if not insert("educational_materials", {"id": material_id, "course_id": teaching["course_id"],
+                "academic_year_id": root["academic_year_id"], "source_revision_id": row["id"], "provider_id": provider,
+                "source_class": "faculty", "category": teaching["category"], "rights_ref": teaching["rights_ref"],
+                "title": row["name"], "search_title": arabic_key(row["name"]), "attribution": "كلية الهندسة المعلوماتية",
+                "digest": row["digest"], "byte_size": row["byte_size"]}, ignore=True):
+                return "published"
+            audit("faculty_material_published", None, material_id, teaching["rights_ref"])
         archived = query("""
             UPDATE faheem_mvp.educational_materials SET archived_at=now()
             WHERE archived_at IS NULL AND withdrawn_at IS NULL AND source_revision_id IN (
@@ -279,6 +323,7 @@ def publish_teaching(drive, root, provider_id, version):
         for old in archived:
             execute("UPDATE faheem_mvp.guide_requests SET state='source_only',result=NULL,plan=NULL WHERE source_ids @> %s",
                     (json_value([old["id"]]),))
+            audit("faculty_material_archived", None, old["id"], teaching["rights_ref"])
     return "published"
 
 
@@ -340,18 +385,21 @@ def process_teaching(drive=None):
 
 @transaction.atomic
 def withdraw(material, actor, evidence):
-    current = one("SELECT withdrawn_at FROM faheem_mvp.educational_materials WHERE id=%s FOR UPDATE", (material,))
+    current = one("SELECT withdrawn_at,provider_id FROM faheem_mvp.educational_materials WHERE id=%s FOR UPDATE", (material,))
     require(current, 404)
     if current["withdrawn_at"]:
         return
     execute("UPDATE faheem_mvp.educational_materials SET withdrawn_at=now(),excerpt=NULL,ai_approved_at=NULL WHERE id=%s", (material,))
     execute("UPDATE faheem_mvp.contributions SET state='withdrawn' WHERE material_id=%s", (material,))
+    execute("UPDATE faheem_mvp.course_resources SET state='withdrawn',withdrawn_at=now() WHERE material_id=%s AND withdrawn_at IS NULL",
+            (material,))
     execute("UPDATE faheem_mvp.guide_requests SET state='unavailable',result=NULL,plan=NULL WHERE source_ids @> %s", (json_value([str(material)]),))
     audit("material_withdrawn", actor, material, evidence)
 
 
 @transaction.atomic
-def curate(actor, course, kind, reference, title, approval, description="", *, platform=None, version=None, requirements=None):
+def curate(actor, course, kind, reference, title, approval, description="", *, platform=None, version=None, requirements=None,
+           zanqa_section=None, revision_day=None):
     require(allows(actor, "content") and EVIDENCE.fullmatch(approval), 403)
     require(config("content_publication"), 503)
     require(3 <= len(title) <= 150 and len(description) <= 500
@@ -362,29 +410,95 @@ def curate(actor, course, kind, reference, title, approval, description="", *, p
         host = one("SELECT faheem_mvp.software_link_host(%s) AS host", (reference,))["host"]
         require(host is not None and host in _software_hosts(), 422, "SOFTWARE_HOST_UNAPPROVED")
     else:
-        require(kind == "zanqa", 422)
+        require(kind == "zanqa" and (zanqa_section is None or zanqa_section in ZANQA_SECTIONS)
+                and (revision_day is None or revision_day in (1, 2, 3)), 422)
         try:
             reference = str(UUID(reference))
         except ValueError:
             require(False, 422)
         material = _material(reference)
         require(material and material["course_id"] == course, 422)
-    resource = insert("course_resources", {"id": uuid4(), "course_id": course, "kind": kind, "title": title,
+    resource = insert("course_resources", {"id": uuid4(), "course_id": course, "kind": kind, "state": "published", "title": title,
         "description": description, "url": reference if kind == "software" else None,
         "material_id": reference if kind == "zanqa" else None, "approval_ref": approval,
         "approved_by": actor, "approved_at": now(),
         "software_platform": platform if kind == "software" else None,
         "software_version": version if kind == "software" else None,
-        "software_requirements": requirements if kind == "software" else None}, returning="id")
+        "software_requirements": requirements if kind == "software" else None,
+        "zanqa_section": zanqa_section if kind == "zanqa" else None,
+        "revision_day": revision_day if kind == "zanqa" else None}, returning="id")
     audit("course_resource_approved", actor, resource, approval)
     return resource
+
+
+@transaction.atomic
+def submit_software_guide(account, course, title, reference, description="", *, platform=None, version=None,
+                          requirements=None, setup_steps=None, attachment_contribution_id=None, academic_year=None):
+    require(config("contribution_policy"), 503)
+    rate_limit(f"software-submit:{account}", 5)
+    title = title.strip()
+    description = (description or "").strip()
+    steps = [step.strip() for step in (setup_steps or ()) if isinstance(step, str) and step.strip()]
+    require(3 <= len(title) <= 150 and len(description) <= 500 and 1 <= len(steps) <= 20
+            and all(3 <= len(step) <= 300 and step.isprintable() for step in steps)
+            and one("SELECT 1 FROM faheem_mvp.courses WHERE id=%s", (course,)), 422)
+    require(all(not value or (len(value) <= maximum and value.isprintable()) for value, maximum in
+                [(platform, 100), (version, 100), (requirements, 500)]), 422)
+    host = one("SELECT faheem_mvp.software_link_host(%s) AS host", (reference,))["host"]
+    require(host is not None and host in _software_hosts(), 422, "SOFTWARE_HOST_UNAPPROVED")
+    year_id = _offering_year(course, academic_year) if academic_year is not None else None
+    if attachment_contribution_id is not None:
+        att = one("SELECT id FROM faheem_mvp.contributions WHERE id=%s AND account_id=%s AND course_id=%s AND state<>'rejected'",
+                  (attachment_contribution_id, account, course))
+        require(att, 422)
+    resource = insert("course_resources", {
+        "id": uuid4(), "account_id": account, "course_id": course, "kind": "software", "state": "submitted",
+        "title": title, "description": description, "url": reference,
+        "software_platform": platform or None, "software_version": version or None,
+        "software_requirements": requirements or None, "setup_steps": json_value(steps),
+        "software_attachment_id": attachment_contribution_id, "academic_year_id": year_id,
+    }, returning="id")
+    emit("AdministrativeNotificationRequired", f"software-guide:{resource}",
+         {"code": "CONTRIBUTION_READY", "operation_id": resource, "recipient_scope": "content"})
+    audit("software_guide_submitted", account, resource)
+    return resource
+
+
+@transaction.atomic
+def moderate_resource(actor, resource, evidence, action):
+    require(allows(actor, "content") and EVIDENCE.fullmatch(evidence), 403)
+    require(action in {"approve", "reject", "withdraw"}, 422)
+    if action == "withdraw":
+        return withdraw_resource(actor, resource, evidence)
+    current = one("SELECT state,kind,software_attachment_id FROM faheem_mvp.course_resources WHERE id=%s FOR UPDATE", (resource,))
+    require(current and current["state"] == "submitted", 409)
+    if action == "approve" and current["software_attachment_id"]:
+        att = one("""
+            SELECT c.state,m.withdrawn_at FROM faheem_mvp.contributions c
+            LEFT JOIN faheem_mvp.educational_materials m ON m.id=c.material_id
+            WHERE c.id=%s
+        """, (current["software_attachment_id"],))
+        require(att and att["state"] == "published" and not att["withdrawn_at"], 409, "ATTACHMENT_NOT_PUBLISHED")
+    if action == "approve":
+        execute("""
+            UPDATE faheem_mvp.course_resources
+            SET state='published',reviewed_by=%s,approved_by=%s,approval_ref=%s,approved_at=now()
+            WHERE id=%s
+        """, (actor, actor, evidence, resource))
+        audit("course_resource_approved", actor, resource, evidence)
+    else:
+        execute("""
+            UPDATE faheem_mvp.course_resources SET state='rejected',reviewed_by=%s,approval_ref=%s
+            WHERE id=%s
+        """, (actor, evidence, resource))
+        audit("course_resource_rejected", actor, resource, evidence)
 
 
 @transaction.atomic
 def withdraw_resource(actor, resource, evidence):
     require(allows(actor, "content") and EVIDENCE.fullmatch(evidence), 403)
     require(execute("""
-        UPDATE faheem_mvp.course_resources SET withdrawn_at=now() WHERE id=%s AND withdrawn_at IS NULL
+        UPDATE faheem_mvp.course_resources SET state='withdrawn',withdrawn_at=now() WHERE id=%s AND withdrawn_at IS NULL
     """, (resource,)), 404)
     audit("course_resource_withdrawn", actor, resource, evidence)
 
@@ -402,14 +516,17 @@ def approve_excerpt(material, actor, evidence, excerpt):
     audit("guide_excerpt_approved", actor, material, evidence)
 
 
-def submit_contribution(account, course, title, rights, file_id, *, year=None, category="summary"):
+def submit_contribution(account, course, title, rights, file_id, *, year=None, category="summary", attribution_consent=True):
     require(config("contribution_policy"), 503)
     require(one("SELECT 1 FROM faheem_mvp.courses WHERE id=%s", (course,)), 422)
     require(category in {"summary", "reference"}, 422)
+    require(one("SELECT count(*) AS total FROM faheem_mvp.contributions WHERE account_id=%s AND created_at>now()-interval '1 day'",
+                (account,))["total"] < 20, 429, "CONTRIBUTION_QUOTA_EXCEEDED")
     academic_year = _offering_year(course, year) if year is not None else None
     entry = insert("contributions", {"id": uuid4(), "account_id": account, "course_id": course,
         "title": title, "rights_ref": rights, "telegram_file_id": file_id,
-        "academic_year_id": academic_year, "category": category}, returning="id")
+        "academic_year_id": academic_year, "category": category,
+        "attribution_consent": bool(attribution_consent)}, returning="id")
     emit("AdministrativeNotificationRequired", f"contribution:{entry}",
          {"code": "CONTRIBUTION_READY", "operation_id": entry, "recipient_scope": "content"})
     return entry
@@ -454,8 +571,13 @@ def create_tip(account, course, year, rights, title, body):
     rate_limit(f"tip-create:{account}", 5)
     title, body = _tip_text(title, body)
     require(re.fullmatch(r"[A-Za-z0-9_.:/-]{3,150}", rights), 422)
+    if year is not None:
+        year_id = _offering_year(course, year)
+    else:
+        require(one("SELECT 1 FROM faheem_mvp.courses WHERE id=%s", (course,)), 422)
+        year_id = None
     return insert("study_tips", {
-        "id": uuid4(), "account_id": account, "course_id": course, "academic_year_id": _offering_year(course, year),
+        "id": uuid4(), "account_id": account, "course_id": course, "academic_year_id": year_id,
         "title": title, "body": body, "rights_ref": rights,
     }, returning="id")
 
@@ -508,7 +630,7 @@ def published_tips(course):
     require(config("content_reads"), 503)
     return query("""
         SELECT t.id,t.title,t.body,y.label AS academic_year,t.published_at
-        FROM faheem_mvp.study_tips t JOIN faheem_mvp.academic_years y ON y.id=t.academic_year_id
+        FROM faheem_mvp.study_tips t LEFT JOIN faheem_mvp.academic_years y ON y.id=t.academic_year_id
         WHERE t.state='published' AND t.course_id=%s ORDER BY t.published_at DESC,t.id LIMIT 25
     """, (course,))
 
@@ -616,12 +738,17 @@ def publish_contribution(entry, telegram, drive):
     with transaction.atomic():
         if not one("SELECT id FROM faheem_mvp.contributions WHERE id=%s AND state='approved' FOR UPDATE", (entry,)):
             return False
+        author = one("SELECT display_name FROM faheem_mvp.student_accounts WHERE id=%s", (item["account_id"],))
+        attribution = (f"مساهمة: {author['display_name']}"
+                       if item.get("attribution_consent") and author and author["display_name"]
+                       else "مساهمة طلابية")
         material = insert("educational_materials", {"id": uuid4(), "course_id": item["course_id"], "provider_id": copy,
             "source_class": "contribution", "category": item["category"], "title": item["title"],
             "academic_year_id": item["academic_year_id"],
             "search_title": arabic_key(item["title"]), "rights_ref": item["rights_ref"],
-            "attribution": "مساهمة طلابية", "digest": checksum, "byte_size": len(body)}, returning="id")
+            "attribution": attribution, "digest": checksum, "byte_size": len(body)}, returning="id")
         execute("UPDATE faheem_mvp.contributions SET state='published',material_id=%s WHERE id=%s", (material, entry))
+        audit("contribution_published", None, material, item["rights_ref"])
     return True
 
 
@@ -710,6 +837,23 @@ def request_guide(account, course, topic, *, scope=None, minutes=None):
         "state": "queued" if refs and config("guide_generation") else "source_only"}, returning="id")
 
 
+def _uncovered_topics(topic, quotes, sources, scope):
+    covered_text = " ".join(item.get("quote", "") for item in (quotes or ()))
+    covered_words = {w for w in arabic_key(covered_text).split() if len(w) >= 3}
+    missing = []
+    if scope is not None:
+        for src in sources:
+            section = (src.get("syllabus_section") or "").strip()
+            if section:
+                sec_words = {w for w in arabic_key(section).split() if len(w) >= 3}
+                if sec_words and not (sec_words & covered_words):
+                    missing.append(section)
+    for word in arabic_key(topic).split():
+        if len(word) >= 3 and word not in covered_words and word not in missing:
+            missing.append(word)
+    return list(dict.fromkeys(missing))
+
+
 def guide_detail(account, guide):
     require(config("content_reads"), 503)
     job = one("SELECT * FROM faheem_mvp.guide_requests WHERE id=%s AND account_id=%s", (guide, account))
@@ -727,6 +871,16 @@ def guide_detail(account, guide):
     sources = approved if ready else _sources(job["course_id"], approved=False, scope=scope)
     result = {"id": job["id"], "state": job["state"] if valid else "source_only", "guide": job["result"] if ready else None,
               "sources": [{"id": row["id"], "title": row["title"], "revision": row["digest"]} for row in sources]}
+    if ready:
+        missing = _uncovered_topics(job["topic"], job["result"], approved, scope)
+        result["generated_at"] = job["completed_at"]
+        result["model_version"] = job["model_version"]
+        result["missing_topics"] = missing
+        result["uncertainty"] = (
+            "بعض محاور المراجعة المطلوبة لا تتوفر لها تغطية كافية في المصادر المعتمدة."
+            if missing
+            else "الدليل استرشادي ومقيّد بالمقتطفات المعتمدة؛ راجع المصادر عند التحقق."
+        )
     if scope is not None:
         result["assessment"] = one("""
             SELECT s.id AS scope_id,y.label AS academic_year,e.label AS session FROM faheem_mvp.publication_scopes s
@@ -751,6 +905,15 @@ def guide_detail(account, guide):
                       "استخدم أمثلة المصدر لاختبار فهمك قبل المراجعة التالية."],
         }
     return result
+
+
+@transaction.atomic
+def refresh_guide(account, guide):
+    require(config("content_reads"), 503)
+    job = one("SELECT * FROM faheem_mvp.guide_requests WHERE id=%s AND account_id=%s FOR UPDATE", (guide, account))
+    require(job, 404)
+    return request_guide(account, job["course_id"], job["topic"], scope=job["assessment_scope_id"],
+                         minutes=job["review_minutes"])
 
 
 def expire_guides(guide=None):

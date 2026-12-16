@@ -1,195 +1,76 @@
 # المعمارية الشاملة وتطبيقات النظام — منصة "فهيم" (System Architecture & Apps Reference)
 
-**الإصدار:** v2.0 · Production-Grade Architecture  
+**الإصدار:** v2.0 · Django MVP Production Architecture (`ADR-002 / TDR-01 / TDR-04–05`)  
 **المنصة:** فهيم (Faheem) — منظومة إدارة المحتوى التعليمي والعلامات الرسمية بكلية الهندسة المعلوماتية، جامعة دمشق  
-**النمط الهندسي:** Modular Monolith (Clean Architecture & Service Layer)  
+**البيئة النشطة:** Django 6.1.3 · Python 3.13 · PostgreSQL 18 (`faheem_mvp`) · Redis · Nginx  
 
 ---
 
-## 1. نظرة عامة على تطبيقات النظام (`apps/`)
+## 1. خريطة المكونات النشطة في الـ MVP (`apps/mvp` + `services/` + `deploy/`)
 
-يتألف النظام من 5 تطبيقات رئيسية مستقلة ومنظمة بعناية وفق مبادئ **Clean Architecture** ونمط **Service-Layer**:
+تعتمد بيئة التشغيل والإنتاج الفعلية نواة **`FaheemBE/project/apps/mvp/`** معزولةً فوق مخطط PostgreSQL المخصص **`faheem_mvp`**، وخدمتين جانبيتين معزولتين بالشبكة الخاصة في **`services/`**، وحزمة تشغيل ونشر في **`deploy/`**.
 
+```mermaid
+flowchart LR
+    Nginx[Nginx Reverse Proxy<br/>deploy/nginx.routes.conf] --> Web[Django Core: apps/mvp<br/>api_urls.py + web_urls.py]
+    Web --> PG[(PostgreSQL 18<br/>Schema: faheem_mvp<br/>Roles: faheem_web / faheem_worker)]
+    Web --> Redis[(Redis Queues + PG Fallback)]
+    Worker[MVP Scheduler & Workers<br/>manage.py mvp worker marks / guides] --> PG
+    Worker --> Redis
+    Worker -->|Mutual HMAC Faheem-v1| Ing[services/ingestion<br/>/v1/extract & /v1/validate-pdf]
+    Worker -->|Mutual HMAC Faheem-v1| Guide[services/guides<br/>/v1/guide v1.0 & v2.0]
+    Worker -->|Dual ServiceAccount| Drive[Google Drive API]
+    Web -->|Webhook / Poll| TG[Telegram Bot API]
+```
+
+### توزيع المسؤوليات داخل النواة والخدمات
+
+1. **نواة المجال في `FaheemBE/project/apps/mvp/`:**
+   - **النطاق الأكاديمي والمرجعي:** `reference.py` (`preview_catalogue`, `preview_roster`, `preview_enrollments` المرتبطة بخيار `--dry-run`)، `academic.py` (المعدلات، المساعدة، الحملة، الترتيب، التدرج السنوي `progress_series`)، `publication.py` (النشر الذري، الـ Fallback، أولوية المصادر)، `ingestion.py`، و`parser_scope.py`.
+   - **الهوية والتعافي والتليغرام:** `identity.py` (إثبات الهاتف، الحسابات، الادعاءات)، `identity_repair.py`، `recovery.py`، `admin_access.py`، و`telegram.py`.
+   - **التكامل مع Drive والمحتوى والتقارير:** `drive.py` (حساب قراءة للكلية وحساب إدارة مستقل للنسخ)، `storage.py` (`reconcile_copies`, `replace_copy`)، `content.py` (المكتبة، المساهمات، النصائح، البرمجيات، الزنقة)، `reports.py`، `operations.py`، و`pilot.py`.
+   - **نقاط الدخول وواجهات التفاعل:** `api_urls.py` (`43` مسار REST)، `web_urls.py` (`33` مسار ويب)، `templates/mvp/` (`19` قالب RTL)، و`management/commands/mvp.py` (أوامر `scheduler`, `worker`, `scan`, `rescan`, `reconcile-copies`, `reference-import`, `roster-import`, `enrollment-import`, `pilot-verify`, `checkpoint`, `recovery-prepare`, `status`, `metrics`).
+2. **الخدمات المصغرة المعزولة (`services/`):**
+   - `services/service_auth.py`: مصادقة وتوقيع استجابة متبادل `Faheem-v1`.
+   - `services/ingestion/`: خدمة استخراج PDF الرقمي والتحقق التعليمي عبر `/v1/extract` و`/v1/extract/jobs` و`/v1/validate-pdf`.
+   - `services/guides/`: خدمة إعداد أدلة الزنقة المعتمدة على الاقتباسات الموثوقة عبر `/v1/guide`.
+3. **حزمة النشر والصلاحيات والقبول (`deploy/`):**
+   - عزل الشبكات والحاويات في `deploy/compose.yaml` وطبقة HTTPS في `deploy/compose.https.yaml`.
+   - تقسيم صلاحيات قاعدة البيانات في `deploy/permissions.sql` (`faheem_web` للقراءة على الجداول الرسمية مقابل `faheem_worker` للمعالجة) مع ترقية الجداول في `deploy/adopt_mvp.sql` وسكربتات الفحص في `deploy/acceptance/`.
+
+---
+
+## 2. رحلات الاستخدام الأساسية (Core Flows)
+
+### أ. رحلة الطالب عبر البوابة والـ API وتليغرام
+1. التثبت من رقم الهاتف عبر بوابة التحقق المعتمدة وإتمام التسجيل الذري أو ربط السجل الأكاديمي (`/register` و`/verify_phone` أو مسار الويب/API).
+2. استعراض العلامات الرسمية والنتائج المعلّقة، والبحث الخاص في السجل، ومتابعة التدرج الأكاديمي وكشوف PDF العربية (`/report`).
+3. تصفح مكتبة المحاضرات والأرشيف ودليل البرمجيات والزنقة، أو طلب دليل مراجعة مدعوم بالمصادر ورفع مساهمات ونصائح دراسية خاضعة للإشراف.
+
+### ب. مسار استخراج ونشر العلامات والرقابة الإدارية
 ```text
-FaheemBE/project/apps/
-├── academic/       # النواة الأكاديمية وسجلات الطلاب والعلامات ونطاقات النشر الذري
-├── drive_sync/     # التكامل الكامل مع Google Drive ومكتبة المحاضرات وزاحف RBCs
-├── ingestion/      # خط معالجة واستخراج الـ PDF والمطابقة وتطبيع النصوص العربية
-├── telegram_bot/   # واجهة التفاعل الكاملة للطالب والإدارة ومعالج الرفع الذكي (Wizard)
-├── operations/     # نمط الصندوق الصادر الموثوق (Transactional Outbox) والأحداث
-└── api/            # المجمع المركزي لواجهات الـ REST API (/api/v1/...)
-```
-
-### تفصيل أدوار التطبيقات:
-1. **`apps.academic` (النواة الأكاديمية):**
-   - **النماذج:** `AcademicRecord`, `YearlyExamIdentity`, `Course`, `AcademicYear`, `ExamSession`, `PublicationScope`, `CurrentGrade`, `GradeComponent`, `GradeProvenance`, `PublicationVersion`, `DerivedAcademicState`.
-   - **المسؤولية:** الحفاظ على الثوابت الأكاديمية وقفل نطاق النشر الذري وتتبع أصل كل علامة (Provenance) ومنع استبدال العلامات دون سند قطعي.
-2. **`apps.drive_sync` (التكامل مع Google Drive والمحتوى التعليمي):**
-   - **النماذج:** `DriveFile`, `SourceRevision`, `SourceMetadataObservation`, `EducationalMaterial`.
-   - **المسؤولية:** الاتصال المباشر بـ Google Drive API عبر Service Account، إنشاء المجلدات وفق شجرة الكلية الرسمية، رفع وتنزيل الملفات، وزحف محاضرات منصة RBCs.
-3. **`apps.ingestion` (خط معالجة العلامات):**
-   - **النماذج:** `ProcessingJob`, `ProcessingAttempt`, `ProcessingArtifact`, `IdentityMatchCandidate`.
-   - **المسؤولية:** تحليل ملفات الـ PDF بواسطة PyMuPDF، تطبيع الأسماء العربية واستخراج الأرقام الامتحانية والدرجات، وتقديم مقترحات مطابقة موثقة بدون سلطة كتابة مباشرة في العلامات الرسمية.
-4. **`apps.telegram_bot` (واجهة تليغرام ومعالج الرفع التفاعلي):**
-   - **النماذج:** `TelegramUser`, `StudentClaimRequest`, `InteractionLog`.
-   - **المسؤولية:** توفير واجهة محادثة ذكية للطلاب للاستعلام عن المواد والعلامات، ومعالج رفع تفاعلي خطوة بخطوة للمشرفين (Upload Wizard) مربوط مباشرة بالدرايف.
-5. **`apps.operations` (الصندوق الصادر وإدارة العمليات):**
-   - **النماذج:** `OutboxEvent`, `ConsumerReceipt`, `NotificationAttempt`.
-   - **المسؤولية:** ضمان التسليم الموثوق للإشعارات والأحداث بشكل ذري مع حفظ العلامات (Transactional Outbox) وتفادي التكرار.
-
----
-
-## 2. مخطط حالات الاستخدام (Use Case Diagrams)
-
-### أ. رحلة الطالب (Student User Flow)
-```mermaid
-flowchart TD
-    Student(("🎓 طالب الكلية"))
-    
-    subgraph Telegram_Student_Interface["واجهة الطالب عبر تليغرام"]
-        UC1["بدء المحادثة /start"]
-        UC2["تصفح مكتبة المحاضرات والملفات"]
-        UC3["اختيار السنة -> التصنيف -> الحصول على رابط درايف"]
-        UC4["طلب توثيق وربط الحساب الأكاديمي /claim"]
-        UC5["استعراض النتائج والعلامات الرسمية /results"]
-    end
-    
-    Student --> UC1
-    UC1 --> UC2
-    UC2 --> UC3
-    UC1 --> UC4
-    UC1 --> UC5
-```
-
-### ب. رحلة المشرف ورفع المحتوى (Admin Upload & Management Flow)
-```mermaid
-flowchart TD
-    Admin(("👑 المشرف / ممثل الدفعة"))
-    
-    subgraph Admin_Wizard_Flow["معالج الرفع الذكي (Interactive Wizard)"]
-        A1["طلب الدخول لمنطقة الرفع /admin أو /upload"]
-        A2["التحقق والمصادقة بكود المشرفين"]
-        A3["اختيار مسار الرفع (علامات / مواد ومحاضرات / سلالم / إعلانات)"]
-        A4["تحديد السنة -> الفصل -> التخصص -> المقرر -> المجلد الفرعي"]
-        A5["تحديد نمط الرفع (ملف واحد أم حزمة ملفات)"]
-        A6["إرسال المستندات عبر تليغرام"]
-        A7["حساب البصمة ورفعها تلقائياً للمجلد المناسب في Google Drive"]
-    end
-    
-    Admin --> A1
-    A1 --> A2
-    A2 -->|نجاح التحقق| A3
-    A3 --> A4
-    A4 --> A5
-    A5 --> A6
-    A6 --> A7
+Google Drive (Read-Only Faculty Root)
+      ↓ (mvp scan / rescan)
+SourceMetadataObservation & Snapshot
+      ↓ (Redis Queue + PG Fallback -> services/ingestion)
+Signed Job & Approved Layout Extraction (/v1/extract)
+      ↓ (ingestion.py + identity_repair.py)
+Atomic Publication Transaction in publication.py (current_grades + fallback + evidence)
+      ↓ (Same Transaction)
+outbox_events -> Telegram Admin/Student Alerts + Batched Academic Re-evaluation
 ```
 
 ---
 
-## 3. مخطط الكيانات والعلاقات الكامل (Entity Relationship Diagram - ERD)
+## 3. ضمانات الأمان والعزل والاختبارات
 
-```mermaid
-erDiagram
-    AcademicRecord ||--o{ YearlyExamIdentity : "يملك هويات سنوية"
-    AcademicRecord ||--o{ CurrentGrade : "يحصل على علامات"
-    AcademicRecord ||--o| TelegramUser : "يرتبط بحساب"
-    AcademicRecord ||--o{ DerivedAcademicState : "له معدلات مشتقة"
-    AcademicRecord ||--o{ StudentClaimRequest : "له طلبات ربط"
-
-    AcademicYear ||--o{ YearlyExamIdentity : "يحدد السنة"
-    AcademicYear ||--o{ ExamSession : "يحتوي دورات"
-    AcademicYear ||--o{ PublicationScope : "يشمل نطاقات نشر"
-
-    ExamSession ||--o{ PublicationScope : "يرتبط بنطاق النشر"
-    Course ||--o{ PublicationScope : "ينشر له نتائج"
-
-    PublicationScope ||--o{ CurrentGrade : "يحتوي علامات ذرية"
-    PublicationScope ||--o{ PublicationVersion : "يسجل إصدارات"
-
-    DriveFile ||--o{ SourceRevision : "له إصدارات بايتات"
-    DriveFile ||--o| EducationalMaterial : "يفهرس كمادة"
-
-    SourceRevision ||--o{ GradeProvenance : "مرجع أصل العلامة"
-    SourceRevision ||--o{ ProcessingJob : "يخضع لمهمة معالجة"
-
-    GradeProvenance ||--o{ CurrentGrade : "يوثق مصدر العلامة"
-    CurrentGrade ||--o{ GradeComponent : "يتكون من أجزاء"
-
-    ProcessingJob ||--o{ ProcessingAttempt : "له محاولات"
-    ProcessingJob ||--o{ ProcessingArtifact : "ينتج مخرجات وسيطة"
-    ProcessingJob ||--o{ IdentityMatchCandidate : "يولد مرشحي مطابقة"
-
-    TelegramUser ||--o{ InteractionLog : "يسجل تفاعلات"
-    TelegramUser ||--o{ StudentClaimRequest : "يقدم طلبات"
-
-    OutboxEvent ||--o{ ConsumerReceipt : "يؤكد استهلاك الحدث"
-    OutboxEvent ||--o{ NotificationAttempt : "يسجل محاولات الإشعار"
-```
+- **حماية الأسرار وحدود الشبكة:** حاويات `postgres` و`redis` في شبكة `data` الداخلية، وحاويات `ingestion` و`guides` في شبكة `services` الداخلية بنظام ملفات للقراءة فقط (`read_only: true`).
+- **فحص التغطية الآلي:** يغطي التطبيق النشط `138` اختباراً على PostgreSQL في `apps/mvp/tests/`، و`8` اختبارات في `services/ingestion/`، و`5` اختبارات في `services/guides/`، إضافةً إلى فحص CI الآلي في `.github/workflows/mvp-core.yml`.
 
 ---
 
-## 4. تدفق عملية الرفع التفاعلية عبر التليغرام نحو درايف (Sequence Diagram)
+## 4. ملحق التطبيقات الإرثية والمرجعية (`LEGACY_FAHEEM_ENABLED`)
 
-يوضح هذا المخطط تسلسل العمليات الكامل عند قيام مشرف برفع محاضرة أو ملف علامات عبر البوت التفاعلي:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Admin as المشرف (Telegram User)
-    participant Bot as Telegram Bot Service
-    participant DB as قاعدة البيانات (SQLite / PostgreSQL)
-    participant Drive as Google Drive API
-    participant Pipeline as Ingestion Pipeline
-
-    Admin->>Bot: يضغط على [📤 رفع وإدارة المحتوى]
-    alt المستخدم غير موثق كمشرف
-        Bot-->>Admin: يطلب كود المصادقة الخاص بالمشرفين
-        Admin->>Bot: يرسل كود المشرفين
-        Bot->>DB: يتحقق من الكود ويرقي المستخدم إلى ADMIN
-    end
-
-    Bot-->>Admin: الخطوة 1: ماذا تريد أن ترفع؟ (علامات / مواد / دورات / إعلانات)
-    Admin->>Bot: يختار [📚 مادة ومحاضرات]
-    
-    Bot-->>Admin: الخطوة 2: اختر السنة الدراسية (سنة ثانية)
-    Admin->>Bot: يختار سنة ثانية
-    
-    Bot-->>Admin: الخطوة 3: اختر الفصل (الفصل الأول)
-    Admin->>Bot: يختار الفصل الأول
-    
-    Bot-->>Admin: الخطوة 4: اختر المقرر الدراسي (البرمجة 3)
-    Admin->>Bot: يختار البرمجة 3
-    
-    Bot-->>Admin: الخطوة 5: اختر المجلد الفرعي (محاضرات)
-    Admin->>Bot: يختار محاضرات
-    
-    Note over Bot,Drive: حل أو إنشاء المسار تلقائياً في Google Drive
-    Bot->>Drive: get_or_create_course_material_folder()
-    Drive-->>Bot: إرجاع folder_id الخاص بالمجلد الهدف
-    
-    Bot-->>Admin: الخطوة 6: هل ترفع ملفاً واحداً أم حزمة متعددة؟
-    Admin->>Bot: يختار [📦 حزمة ملفات متعددة]
-    
-    Bot-->>Admin: جاهز لاستقبال الملفات! أرسل ملفك الآن...
-    Admin->>Bot: يرسل ملف PDF المحاضرة
-    
-    Bot->>Bot: تنزيل الملف وحساب بصمة SHA-256
-    Bot->>Drive: upload_file(temp_pdf, folder_id)
-    Drive-->>Bot: تأكيد الرفع وإرجاع webViewLink
-    
-    Bot->>DB: تسجيل في DriveFile وفهرسة في EducationalMaterial
-    opt في حال رفع ملف علامات رسمية
-        Bot->>Pipeline: إطلاق IngestionPipeline لاستخراج الجداول والدرجات
-    end
-    
-    Bot-->>Admin: ✅ تم الرفع بنجاح! اسم الملف + البصمة + رابط درايف المباشر
-```
-
----
-
-## 5. الخلاصة وضمانات الجودة
-
-- **حماية البيانات والأصل:** لا يتم اعتماد أي علامة أو رفع أي ملف دون حساب بصمة الـ SHA-256 الدقيقة لضمان عدم تلف الملفات أو تكرارها.
-- **التدرج في الصلاحيات:** قنوات الاستعلام متاحة لجميع الطلاب، في حين أن مسارات الرفع والقرارات الأكاديمية محصورة بالمشرفين الموثقين.
-- **المرونة:** تم بناء النظام ليعمل بكفاءة فائقة على أجهزة التطوير المحلية (باستخدام SQLite و Long-Polling)، كما أنه جاهز بنسبة 100% للنشر السحابي في بيئات الإنتاج (PostgreSQL و Webhooks).
+تتضمن شجرة `FaheemBE/project/apps/` ستة تطبيقات موروثة من المرحلة الأولى (`academic`, `api`, `drive_sync`, `ingestion`, `operations`, `telegram_bot`) وبيانات مرجعية في `reference_data/`:
+- **التعطيل التلقائي:** في `project/settings.py` تكون قيمة `LEGACY_FAHEEM_ENABLED=False` افتراضياً، وفي `project/urls.py` تُمنع `admin/` و`apps.api.urls` خارج التطوير المحلي وتُرفع `ImproperlyConfigured` في وضع الإنتاج (`DEBUG=False`).
+- **عدم التداخل:** مسارات الويب والـ API وأوامر الـ CLI الفعلية للإنتاج تعتمد حصراً على `apps.mvp` و`services/`.

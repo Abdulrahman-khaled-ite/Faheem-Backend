@@ -5,7 +5,7 @@ from django.http import HttpResponse, JsonResponse
 from django.urls import path
 from rest_framework import serializers as s
 
-from . import academic, content, identity, reports, telegram
+from . import academic, content, identity, publication, reports, telegram
 from .http import api, checked_params, integer, json_body, text
 from .support import Rejected, config, one, require
 
@@ -40,8 +40,8 @@ def _secret():
     return text(72, trim_whitespace=False)
 
 
-def _token():
-    return s.RegexField(r"\A[a-f0-9]{64}\Z", trim_whitespace=False)
+def _token(**kwargs):
+    return s.RegexField(r"\A[a-f0-9]{64}\Z", trim_whitespace=False, **kwargs)
 
 
 def _status(data, status):
@@ -70,11 +70,38 @@ def registration_challenge(request):
 
 
 @api("POST", "auth", 8)
+def registration_candidates(request):
+    data = _phone_input(
+        request,
+        challenge=_token(),
+        name=text(150),
+        year=s.IntegerField(min_value=1900, max_value=2200),
+        university_id=text(64, required=False, allow_blank=True),
+        proof=text(150, required=False, allow_blank=True, trim_whitespace=False),
+    )
+    return {"candidates": identity.preactivation_candidates(
+        data["challenge"], data["name"], data["year"], data.get("university_id") or None,
+        phone=data["phone"], proof=data.get("proof") or None,
+    )}
+
+
+@api("POST", "auth", 8)
 def register(request):
-    data = _phone_input(request, name=text(150), password=_secret(), challenge=_token(),
-                        proof=text(150, trim_whitespace=False))
-    return _status({"token": identity.register(data["phone"], data["name"], data["password"],
-                                               data["challenge"], data["proof"])}, 201)
+    data = _phone_input(
+        request,
+        name=text(150),
+        password=_secret(),
+        challenge=_token(),
+        proof=text(150, required=False, allow_blank=True, trim_whitespace=False),
+        record_mode=s.ChoiceField(choices=["provisional", "candidate"], required=False, allow_blank=True),
+        candidate=_token(required=False, allow_blank=True),
+    )
+    return _status({"token": identity.register(
+        data["phone"], data["name"], data["password"], data["challenge"],
+        data.get("proof") or None,
+        record_mode=data.get("record_mode") or None,
+        candidate=data.get("candidate") or None,
+    )}, 201)
 
 
 @api("POST", "auth", 8)
@@ -135,6 +162,14 @@ def results(request):
                                              page=filters.get("page", 1), session_token=token)
 
 
+@api("GET", "marks-source-download", 30)
+def marks_source(request, scope):
+    from .web_urls import _pdf
+
+    return _pdf(publication.download_marks_source(_account(request), scope), f"faheem-marks-{scope}.pdf",
+                inline=request.GET.get("preview") == "1")
+
+
 @api("POST", "report", 8)
 def request_report(request):
     account = _account(request)
@@ -156,9 +191,10 @@ def search_record(request):
 def record_filters(params):
     data = checked_params(params, name=text(150, required=False, allow_blank=True),
                           academic_year_id=integer(required=False), exam_number=text(32, required=False, allow_blank=True),
-                          course_id=integer(required=False), page=integer(1000, required=False))
+                          course_id=integer(required=False), university_id=text(64, required=False, allow_blank=True),
+                          page=integer(1000, required=False))
     return {"name": data.get("name", ""), "year": data.get("academic_year_id"), "exam": data.get("exam_number") or None,
-            "course": data.get("course_id"), "page": data.get("page", 1)}
+            "course": data.get("course_id"), "university_id": data.get("university_id") or None, "page": data.get("page", 1)}
 
 
 @api("POST", "directory-search", 15)
@@ -292,6 +328,35 @@ def software(request):
                               search=filters.get("q", ""), page=filters.get("page", 1), page_size=100))
 
 
+@api("POST", "software", 8)
+def draft_software(request):
+    account = _account(request)
+    raw = json_body(request)
+    data = checked_params(
+        raw,
+        course_id=integer(),
+        title=text(150),
+        url=text(300),
+        description=text(500, required=False, allow_blank=True),
+        platform=text(100, required=False, allow_blank=True),
+        version=text(100, required=False, allow_blank=True),
+        requirements=text(500, required=False, allow_blank=True),
+        academic_year=s.IntegerField(min_value=1900, max_value=2200, required=False, allow_null=True),
+    )
+    steps = raw.get("setup_steps")
+    require(isinstance(steps, list), 422)
+    att_id = raw.get("attachment_contribution_id")
+    if att_id is not None:
+        require(isinstance(att_id, str), 422)
+    entry = content.submit_software_guide(
+        account, data["course_id"], data["title"], data["url"], data.get("description", ""),
+        platform=data.get("platform") or None, version=data.get("version") or None,
+        requirements=data.get("requirements") or None, setup_steps=steps,
+        attachment_contribution_id=att_id, academic_year=data.get("academic_year"),
+    )
+    return _status({"id": entry}, 201)
+
+
 @api("GET", "library-download", 30)
 def download(request, material):
     from .web_urls import _pdf
@@ -330,9 +395,9 @@ def my_tips(request):
 @api("POST", "study-tips", 8)
 def draft_tip(request):
     account = _account(request)
-    data = checked_params(json_body(request), course=integer(), year=s.IntegerField(min_value=1900, max_value=2200),
+    data = checked_params(json_body(request), course=integer(), year=s.IntegerField(min_value=1900, max_value=2200, required=False, allow_null=True),
                           rights=text(150), title=text(150), body=text(2000))
-    return _status({"id": content.create_tip(account, **data)}, 201)
+    return _status({"id": content.create_tip(account, data["course"], data.get("year"), data["rights"], data["title"], data["body"])}, 201)
 
 
 @api("POST", "study-tips", 8)
@@ -367,6 +432,11 @@ def guide(request, guide_id):
     return content.guide_detail(_account(request), guide_id)
 
 
+@api("POST", "guide", 8)
+def refresh_guide(request, guide_id):
+    return _status({"id": content.refresh_guide(_account(request), guide_id)}, 202)
+
+
 @api("GET")
 def contributions(request):
     account = _account(request)
@@ -384,6 +454,7 @@ urlpatterns = [
     path("telegram/webhook", webhook),
     path("telegram/webhook/", webhook),
     path("auth/registration/challenge", registration_challenge),
+    path("auth/registration/candidates", registration_candidates),
     path("auth/registration", register),
     path("auth/login", login),
     path("auth/logout", logout),
@@ -394,6 +465,7 @@ urlpatterns = [
     path("student/telegram-code", binding_code),
     path("student/telegram-unbind", unbind_telegram),
     path("student/results", results),
+    path("student/results/<int:scope>/source", marks_source),
     path("student/reports", request_report),
     path("student/reports/<uuid:report_id>", report_status),
     path("student/record-search", search_record),
@@ -415,8 +487,10 @@ urlpatterns = [
     path("library", library),
     path("library/navigation", library_navigation),
     path("library/software", software),
+    path("library/software/draft", draft_software),
     path("library/<uuid:material>", download),
     path("library/<uuid:material>/report", report_material),
     path("guides", request_guide),
     path("guides/<uuid:guide_id>", guide),
+    path("guides/<uuid:guide_id>/refresh", refresh_guide),
 ]

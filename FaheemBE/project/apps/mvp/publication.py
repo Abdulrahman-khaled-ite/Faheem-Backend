@@ -4,9 +4,12 @@ from collections import Counter, defaultdict
 from datetime import timedelta
 from uuid import uuid4
 
+import httpx
 from django.db import transaction
 from django.utils.timezone import now
+from google.auth.exceptions import GoogleAuthError
 
+from .drive import GoogleDrive
 from .parser_scope import verified_context
 from .support import (
     Rejected, arabic_key, config, digest, encoded, execute, insert, json_value, one, query, require,
@@ -36,11 +39,13 @@ def invalidate_records(record_ids):
         SET input_revision = derived_academic_states.input_revision + 1,
             invalidated_at=CASE WHEN derived_academic_states.computed_revision=derived_academic_states.input_revision
                                THEN now() ELSE derived_academic_states.invalidated_at END,
-            result=derived_academic_states.result-'effective_courses'
+            result=derived_academic_states.result-'effective_courses'-'effective_course_details'-'actual_pass_periods'-'attempts_history'
     """, (records,))
     execute("""
-        UPDATE faheem_mvp.annual_academic_evaluations SET result=result-'effective_courses'
-        WHERE academic_record_id=ANY(%s::bigint[]) AND result ? 'effective_courses'
+        UPDATE faheem_mvp.annual_academic_evaluations
+        SET result=result-'effective_courses'-'effective_course_details'-'actual_pass_periods'-'attempts_history'
+        WHERE academic_record_id=ANY(%s::bigint[])
+          AND result ?| array['effective_courses','effective_course_details','actual_pass_periods','attempts_history']
     """, (records,))
 
 
@@ -167,6 +172,70 @@ def manifest_matches(job, manifest):
     ) == ("1.0", job["id"], job["attempt"], job["revision_id"], job["parser_profile_id"])
 
 
+def _redacted_summary(manifest):
+    raw = manifest.get("document_summary")
+    if not isinstance(raw, dict):
+        return None
+    fields = ("pages_total", "pages_checked", "text_layer", "layout_id", "failure_reason",
+              "rows_total", "rows_valid", "rows_blank", "rows_absent", "rows_unreadable", "repeated_headers")
+    return {key: raw[key] for key in fields if key in raw}
+
+
+def _apply_identity_intents(scope, job, rows):
+    from .identity import audit
+
+    intents = query("""
+        SELECT * FROM faheem_mvp.official_identity_intents
+        WHERE observation_id=%s AND consumed_at IS NULL ORDER BY row_ref FOR UPDATE
+    """, (job["observation_id"],))
+    if not intents:
+        return
+    one("SELECT id FROM faheem_mvp.academic_years WHERE id=%s FOR UPDATE", (scope["academic_year_id"],))
+    revision_digest = one("SELECT digest FROM faheem_mvp.source_revisions WHERE id=%s", (job["revision_id"],))["digest"]
+    rows_by_ref = {r.get("row_ref"): r for r in rows if isinstance(r, dict) and isinstance(r.get("row_ref"), str)}
+    for intent in intents:
+        row = rows_by_ref.get(intent["row_ref"])
+        require(row and row.get("exam_number") == intent["exam_number"]
+                and isinstance(row.get("raw_name"), str)
+                and arabic_key(row["raw_name"]) == arabic_key(intent["official_name"]),
+                409, "IDENTITY_INTENT_MISMATCH")
+        require(not hmac.compare_digest(intent["evidence_origin"], revision_digest),
+                409, "CORROBORATION_ORIGIN_NOT_INDEPENDENT")
+        require(not one("""
+            SELECT 1 FROM faheem_mvp.retired_yearly_exam_identities WHERE academic_year_id=%s AND exam_number=%s
+        """, (scope["academic_year_id"], intent["exam_number"])), 409, "IDENTITY_INTENT_CONFLICT")
+        normalized = arabic_key(intent["official_name"])
+        record = one("SELECT * FROM faheem_mvp.academic_records WHERE university_id=%s FOR UPDATE",
+                     (intent["university_id"],))
+        if record:
+            require(record["provenance"] == "faculty" and record["replaced_by"] is None
+                    and record["normalized_name"] == normalized, 409, "IDENTITY_INTENT_CONFLICT")
+            record_id = record["id"]
+        else:
+            record_id = insert("academic_records", {
+                "university_id": intent["university_id"], "official_name": intent["official_name"],
+                "department_code": intent["department_code"], "normalized_name": normalized, "provenance": "faculty",
+            }, returning="id")
+        existing_year = one("""
+            SELECT academic_record_id,evidence_origin FROM faheem_mvp.yearly_exam_identities
+            WHERE academic_year_id=%s AND exam_number=%s FOR UPDATE
+        """, (scope["academic_year_id"], intent["exam_number"]))
+        if existing_year:
+            require(existing_year["academic_record_id"] == record_id, 409, "IDENTITY_INTENT_CONFLICT")
+        else:
+            require(insert("yearly_exam_identities", {
+                "academic_year_id": scope["academic_year_id"], "exam_number": intent["exam_number"],
+                "academic_record_id": record_id, "evidence_ref": intent["evidence_ref"],
+                "evidence_origin": intent["evidence_origin"], "verified_at": now(), "roster_name_key": normalized,
+            }, ignore=True), 409, "IDENTITY_INTENT_CONFLICT")
+        execute("""
+            UPDATE faheem_mvp.official_identity_intents SET consumed_at=now(),academic_record_id=%s
+            WHERE observation_id=%s AND row_ref=%s
+        """, (record_id, intent["observation_id"], intent["row_ref"]))
+        audit("official_identity_created_in_publication", intent["approved_by"],
+              f"{record_id}:{scope['academic_year_id']}:{intent['exam_number']}", intent["evidence_ref"])
+
+
 @transaction.atomic
 def publish_marks(job_id, attempt, manifest, manifest_digest):
     target = one("SELECT scope_id FROM faheem_mvp.processing_jobs WHERE id=%s", (job_id,))
@@ -203,24 +272,29 @@ def publish_marks(job_id, attempt, manifest, manifest_digest):
         return terminal("superseded", "SOURCE_OR_VERSION_SUPERSEDED")
     if preferred["availability"] != "available":
         return "waiting_source"
+    doc_summary = _redacted_summary(manifest)
+    doc_payload = {"document": doc_summary} if doc_summary else {}
     try:
         context_valid = verified_context(job, manifest)
     except Rejected as error:
-        return terminal("blocked", error.code)
+        return terminal("blocked", error.code, doc_payload or None)
     if not context_valid:
-        return terminal("blocked", "DOCUMENT_CONTEXT_INVALID")
+        return terminal("blocked", "DOCUMENT_CONTEXT_INVALID", doc_payload or None)
     layout_id = manifest.get("layout_id")
     if not one("SELECT 1 FROM faheem_mvp.managed_copies WHERE revision_id=%s AND revoked_at IS NULL", (job["revision_id"],)):
         return "waiting_source"
     rows = manifest.get("rows")
     if not isinstance(rows, list) or len(rows) > 20_000:
-        return terminal("blocked", "MANIFEST_ROWS_INVALID")
+        return terminal("blocked", "MANIFEST_ROWS_INVALID", doc_payload or None)
+    intent_savepoint = transaction.savepoint()
     try:
+        _apply_identity_intents(scope, job, rows)
         candidates, dispositions = resolve_rows(scope["academic_year_id"], rows)
     except Rejected as error:
-        return terminal("blocked", error.code)
+        transaction.savepoint_rollback(intent_savepoint)
+        return terminal("blocked", error.code, doc_payload or None)
     reliable = sum(row[0] is not None for row in candidates.values())
-    summary = {"rows": len(rows), "resolved": len(candidates), "reliable": reliable}
+    summary = {"rows": len(rows), "resolved": len(candidates), "reliable": reliable, **doc_payload}
     previous = {row["academic_record_id"]: row for row in query(
         "SELECT * FROM faheem_mvp.current_grades WHERE scope_id=%s", (scope_id,))}
     changed = {}
@@ -229,10 +303,11 @@ def publish_marks(job_id, attempt, manifest, manifest_digest):
         if prior and mark is None:
             continue
         if prior and mark == prior["final_mark"]:
-            components = prior["components"] | components
-            if components == prior["components"]:
+            merged = prior["components"] | components
+            if not config("component_only_updates") or merged == prior["components"]:
                 dispositions[ref]["disposition"] = "unchanged"
                 continue
+            components = merged
         if reliable:
             changed[record] = (mark, reason, components, ref)
             dispositions[ref]["disposition"] = "applied"
@@ -246,6 +321,10 @@ def publish_marks(job_id, attempt, manifest, manifest_digest):
             "disposition": "fallback_" + candidate[1] if candidate else "fallback_omitted_or_unmatched",
             "retained_revision_id": prior["source_revision_id"],
         }
+    if reliable == 0 or not changed:
+        transaction.savepoint_rollback(intent_savepoint)
+    else:
+        transaction.savepoint_commit(intent_savepoint)
     store_row_evidence(job_id, attempt, list(dispositions.values()))
     summary["dispositions"] = dict(Counter(item["disposition"] for item in dispositions.values()))
     if reliable == 0:
@@ -305,3 +384,59 @@ def publish_marks(job_id, attempt, manifest, manifest_digest):
         "scope_id": scope_id, "version": version, "record_ids": sorted(changed),
     })
     return terminal("published", "EFFECTIVE_SET_CHANGED", summary)
+
+
+def _marks_source_copy(account, scope_id):
+    from .identity import student_query
+
+    rows = student_query("""
+        WITH linked AS (
+            SELECT r.id
+            FROM faheem_mvp.academic_account_links l
+            JOIN faheem_mvp.academic_records r ON r.id=l.academic_record_id
+            WHERE l.account_id=(SELECT account_id FROM request_account)
+              AND l.ended_at IS NULL AND r.provenance='faculty' AND r.replaced_by IS NULL
+        )
+        SELECT (SELECT id FROM linked) AS record_id,
+               EXISTS (SELECT 1 FROM faheem_mvp.current_grades g
+                       WHERE g.scope_id=%s AND g.academic_record_id=(SELECT id FROM linked))
+               OR EXISTS (SELECT 1 FROM faheem_mvp.assessment_enrollments e
+                          WHERE e.scope_id=%s AND e.academic_record_id=(SELECT id FROM linked)) AS authorized,
+               s.state AS scope_state, m.id AS copy_id, m.provider_id, m.revoked_at,
+               r.digest, r.byte_size, y.start_year
+        FROM faheem_mvp.publication_scopes s
+        JOIN faheem_mvp.academic_years y ON y.id=s.academic_year_id
+        LEFT JOIN faheem_mvp.source_metadata_observations o ON o.id=s.accepted_observation_id
+        LEFT JOIN faheem_mvp.source_revisions r ON r.id=o.revision_id
+        LEFT JOIN faheem_mvp.managed_copies m ON m.revision_id=r.id
+        WHERE s.id=%s
+    """, (scope_id, scope_id, scope_id), account=account)
+    row = rows[0] if rows else None
+    require(row, 404)
+    require(row["record_id"] is not None and row["authorized"], 403, "MARKS_SOURCE_FORBIDDEN")
+    require(row["scope_state"] == "published" and row["provider_id"] and row["revoked_at"] is None, 404)
+    return row
+
+
+def download_marks_source(account, scope_id, drive=None):
+    """Serve the verified current managed copy of a published marks scope under U05 disclosure policy."""
+    require(config("academic_reads"), 503)
+    require(bool(config("marks_source_disclosure")), 403, "MARKS_SOURCE_DISCLOSURE_DISABLED")
+    copy = _marks_source_copy(account, scope_id)
+    drive = drive or GoogleDrive(budget_seconds=20)
+    provider, checksum, size, year = copy["provider_id"], copy["digest"], copy["byte_size"], copy["start_year"]
+    body = None
+    try:
+        if drive.verified_copy(provider, checksum, size, year=year):
+            body = drive.bytes(provider, managed=True)
+    except (GoogleAuthError, OSError, RuntimeError, ValueError, httpx.HTTPError):
+        pass
+    current = _marks_source_copy(account, scope_id)
+    require((provider, checksum, size) == (current["provider_id"], current["digest"], current["byte_size"]),
+            503, "MANAGED_COPY_UNAVAILABLE")
+    if body is None or len(body) != size or not hmac.compare_digest(checksum, digest(body)):
+        emit("AdministrativeNotificationRequired", f"copy:marks:{copy['copy_id']}:{now().date()}", {
+            "code": "MANAGED_COPY_UNAVAILABLE", "operation_id": copy["copy_id"],
+        }, now() + timedelta(minutes=config("alert_window_minutes")))
+        raise Rejected(503, "MANAGED_COPY_UNAVAILABLE")
+    return body

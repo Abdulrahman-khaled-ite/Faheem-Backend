@@ -7,7 +7,7 @@
     <ul class="resources">
         {% for item in history.items %}
             <li>
-                <strong>{{ item.title }}</strong><small>{{ item.course }}</small>
+                <strong>{{ item.title }}</strong><small>{{ item.course }} · <bdi>{{ item.created_at|date:"Y-m-d" }}</bdi></small>
                 {% if item.state == 'submitted' %}قيد المراجعة
                 {% elif item.state == 'approved' %}معتمدة وقيد النشر
                 {% elif item.state == 'rejected' %}مرفوضة

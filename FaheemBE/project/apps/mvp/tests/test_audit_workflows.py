@@ -6,16 +6,18 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from django.conf import settings
-from django.db import connection
+from django.core.management import call_command
+from django.db import DatabaseError, connection, transaction
 from django.test import TestCase
+from django.utils.timezone import now
 from httpx import ConnectError
 from redis import ConnectionError as RedisConnectionError
 
 from .. import academic, content, identity, identity_repair, operations, reference, reports, storage
 from ..management.commands.mvp import poll_telegram, run_periodic
 from ..publication import emit
-from ..support import Rejected, digest, execute, insert, json_value, one
-from ..telegram import accept_update, command, handle_one
+from ..support import Rejected, arabic_key, digest, execute, insert, json_value, one, query
+from ..telegram import accept_update, callback_token, command, handle_one
 from .test_publication import PublicationFixture
 
 
@@ -54,6 +56,68 @@ class AuditWorkflowTest(PublicationFixture, TestCase):
             self.assertEqual("2", one("SELECT exam_number FROM faheem_mvp.retired_yearly_exam_identities")["exam_number"])
             command(42, f"/merge_records {source} {canonical} faculty-roster-review")
             self.assertEqual(canonical, one("SELECT replaced_by FROM faheem_mvp.academic_records WHERE id=%s", (source,))["replaced_by"])
+
+    def test_unknown_row_corroboration_checks_origin_and_publishes_new_identity_atomically(self):
+        pdf_digest = digest("unknown-marks")
+        rev, _ = self.observe("unknown-marks", 1)
+        execute("UPDATE faheem_mvp.source_revisions SET digest=%s WHERE id=%s", (pdf_digest, rev))
+        first_job = self.prepare()
+        rows = [self.row(1, 84), {"exam_number": "77", "raw_name": "طالب مستجد", "row_ref": "page:1/row:2",
+                                    "mark": 92, "state": "valid", "components": {}}]
+        self.assertEqual("published", self.finish(first_job, rows))
+        self.assertEqual(1, len(self.grades()))
+        new_student_ref = "page:1/row:2"
+        conflicting_origin = digest("existing-roster-origin")
+        execute("UPDATE faheem_mvp.yearly_exam_identities SET evidence_origin=%s WHERE academic_year_id=%s AND exam_number='1'",
+                (conflicting_origin, self.year))
+
+        cfg = {**settings.MVP_CONFIG, "academic_claims": True, "official_ingestion": True}
+        with self.settings(MVP_CONFIG=cfg):
+            reviews = command(42, f"/row_reviews {first_job['id']}")
+            self.assertIn("unknown_exam_number", reviews)
+            with self.assertRaises(Rejected):
+                command(43, f"/row_identity {first_job['id']} {new_student_ref} 77 U-077 card-proof {digest('card')} | طالب مستجد")
+            # Marks PDF itself cannot corroborate its own unknown student row.
+            with self.assertRaisesMessage(Rejected, "CORROBORATION_ORIGIN_NOT_INDEPENDENT"):
+                command(42, f"/row_identity {first_job['id']} {new_student_ref} 77 U-077 card-proof {pdf_digest} | طالب مستجد")
+            # Shared origin of a conflicting roster identity cannot corroborate a contested row.
+            execute("""
+                INSERT INTO faheem_mvp.processing_row_evidence (job_id,attempt,evidence_key,row_ref,disposition)
+                VALUES (%s,%s,'page:1/row:3','page:1/row:3','identity_mismatch')
+            """, (first_job["id"], first_job["attempt"]))
+            with self.assertRaisesMessage(Rejected, "CORROBORATION_ORIGIN_NOT_INDEPENDENT"):
+                identity_repair.stage_identity_intent(
+                    42, first_job["id"], "page:1/row:3", "1", "U-001-ALT", "طالب مختلف", "card-proof", conflicting_origin,
+                )
+
+            card_origin = digest("verified-faculty-student-card-077")
+            reply = command(42, f"/row_identity {first_job['id']} {new_student_ref} 77 U-077 card-proof-77 {card_origin} | طالب مستجد")
+            self.assertIn("الهوية الرسمية", reply)
+            # Staging alone creates no permanent record or annual identity yet.
+            self.assertIsNone(one("SELECT id FROM faheem_mvp.academic_records WHERE university_id='U-077'"))
+
+            # A blocked publication rolls back the atomic savepoint without leaving created records behind.
+            second_job_id = operations.reextract(42, first_job["id"], "retry-with-identity-77")
+            blocked_job = one("SELECT * FROM faheem_mvp.processing_jobs WHERE id=%s", (second_job_id,))
+            self.assertEqual("blocked", self.finish(blocked_job, rows, context=False))
+            self.assertIsNone(one("SELECT id FROM faheem_mvp.academic_records WHERE university_id='U-077'"))
+
+            # Successful re-extraction creates record, annual identity (with origin), consumes intent, and commits grade atomically.
+            operations.reextract(42, second_job_id, "retry-after-blocked")
+            third_job = self.prepare()
+            self.assertEqual("published", self.finish(third_job, rows))
+            created = one("SELECT id FROM faheem_mvp.academic_records WHERE university_id='U-077'")
+            self.assertIsNotNone(created)
+            annual = one("SELECT evidence_origin,academic_record_id FROM faheem_mvp.yearly_exam_identities WHERE academic_year_id=%s AND exam_number='77'",
+                         (self.year,))
+            self.assertEqual((card_origin, created["id"]), (annual["evidence_origin"], annual["academic_record_id"]))
+            grade = one("SELECT final_mark FROM faheem_mvp.current_grades WHERE scope_id=%s AND academic_record_id=%s",
+                        (self.scope, created["id"]))
+            self.assertEqual(92, grade["final_mark"])
+            consumed = one("SELECT consumed_at,academic_record_id FROM faheem_mvp.official_identity_intents WHERE row_ref=%s",
+                           (new_student_ref,))
+            self.assertIsNotNone(consumed["consumed_at"])
+            self.assertEqual(created["id"], consumed["academic_record_id"])
 
     def test_scoped_guide_uses_approved_syllabus_sources_and_respects_the_study_budget(self):
         insert("telegram_bindings", {"account_id": self.account, "telegram_id": 45})
@@ -207,6 +271,76 @@ class AuditWorkflowTest(PublicationFixture, TestCase):
             identity.approve_claim(request, 42, "test-confirmed")
             self.assertEqual(record, one("SELECT academic_record_id FROM faheem_mvp.academic_account_links")["academic_record_id"])
 
+    def test_claim_candidate_limit_enforces_configured_boundary_14_15_16(self):
+        applicant = insert("student_accounts", {"phone": "0912345690", "display_name": "طالب تجريبي عام",
+                                                "password_hash": "unused", "phone_evidence_ref": "test-proof"},
+                           returning="id")
+
+        def add_record(idx):
+            name = f"طالب تجريبي عام {idx:02d}"
+            rec = insert("academic_records", {"official_name": name, "normalized_name": arabic_key(name),
+                                              "provenance": "faculty"}, returning="id")
+            insert("yearly_exam_identities", {"academic_year_id": self.year, "exam_number": str(1000 + idx),
+                                              "academic_record_id": rec, "evidence_ref": "synthetic-roster",
+                                              "verified_at": now()})
+            return rec
+
+        for idx in range(1, 15):
+            add_record(idx)
+        cfg = {**settings.MVP_CONFIG, "academic_claims": True, "claim_candidate_approval": "synthetic-privacy"}
+        with self.settings(MVP_CONFIG=cfg):
+            self.assertEqual(14, len(identity.claim_candidates(applicant, 2025)))
+            add_record(15)
+            self.assertEqual(15, len(identity.claim_candidates(applicant, 2025)))
+            add_record(16)
+            self.assertEqual(15, len(identity.claim_candidates(applicant, 2025)))
+            with self.settings(MVP_CONFIG={**cfg, "claim_candidate_limit": 3}):
+                self.assertEqual(3, len(identity.claim_candidates(applicant, 2025)))
+
+    def test_staff_can_list_reject_pending_claims_and_relink_with_audit(self):
+        execute("UPDATE faheem_mvp.academic_records SET official_name='طالب تجريبي', normalized_name=%s WHERE id IN (%s, %s)",
+                (arabic_key("طالب تجريبي"), self.records[1], self.records[2]))
+        other = self.student("0912345691")
+        cfg = {**settings.MVP_CONFIG, "academic_claims": True, "claim_candidate_approval": "synthetic-privacy"}
+        with self.settings(MVP_CONFIG=cfg):
+            first = identity.claim_candidates(self.account, 2025)[0]["candidate"]
+            pending_id = identity.select_candidate(self.account, first)
+            listing = command(42, "/pending_claims")
+            self.assertIn(str(pending_id), listing)
+            self.assertNotIn("0912345678", listing)
+            self.assertNotIn("طالب تجريبي", listing)
+            for unauthorized in ("/pending_claims", f"/reject_claim {pending_id} nope",
+                                 f"/relink_account {self.account} {self.records[2]} nope"):
+                with self.assertRaises(Rejected):
+                    command(999, unauthorized)
+            second = identity.claim_candidates(self.account, 2025)[0]["candidate"]
+            with self.assertRaises(Rejected):
+                identity.select_candidate(self.account, second)
+            command(42, f"/reject_claim {pending_id} wrong-match")
+            self.assertEqual("rejected", one("SELECT state FROM faheem_mvp.record_claims WHERE id=%s", (pending_id,))["state"])
+            self.assertIsNotNone(one("SELECT 1 FROM faheem_mvp.security_audit WHERE action='academic_claim_rejected' AND subject_ref=%s",
+                                     (str(pending_id),)))
+            replacement_claim = identity.select_candidate(self.account, second)
+            identity.approve_claim(replacement_claim, 42, "confirmed-first")
+            shared_code = identity.invite_claim(42, other, self.records[1], "shared-invite")
+            identity.approve_claim(identity.request_claim(other, shared_code), 42, "shared-confirmed")
+            reply = command(42, f"/relink_account {self.account} {self.records[2]} verified-faculty-transfer")
+            self.assertIn("استبدال", reply)
+            self.assertEqual(self.records[2], one("""
+                SELECT academic_record_id FROM faheem_mvp.academic_account_links
+                WHERE account_id=%s AND ended_at IS NULL
+            """, (self.account,))["academic_record_id"])
+            self.assertEqual(self.records[1], one("""
+                SELECT academic_record_id FROM faheem_mvp.academic_account_links
+                WHERE account_id=%s AND ended_at IS NULL
+            """, (other,))["academic_record_id"])
+            self.assertIsNotNone(one("""
+                SELECT 1 FROM faheem_mvp.security_audit
+                WHERE action='academic_link_replaced' AND subject_ref=%s AND evidence_ref='verified-faculty-transfer'
+            """, (f"{self.account}:{self.records[1]}->{self.records[2]}",)))
+            with self.assertRaises(Rejected):
+                command(42, f"/relink_account {self.account} {self.records[2]} duplicate-transfer")
+
     def test_record_search_filters_from_all_channels_and_directory_is_redacted(self):
         record = self.records[1]
         self.observe("search-fixture", 1)
@@ -235,6 +369,75 @@ class AuditWorkflowTest(PublicationFixture, TestCase):
                 self.assertEqual(200, response.status_code)
                 self.assertEqual(5, len(response.json()["items"]))
                 self.assertEqual({"official_name", "department", "provenance"}, set(response.json()["items"][0]))
+
+    def test_record_search_university_id_and_25_page_boundary_redacts_directory_cards(self):
+        insert("departments", {"code": "CS", "name": "البرمجيات"}, ignore=True)
+        for idx in range(1, 27):
+            name = f"طالب بحث {idx:03d}"
+            insert(
+                "academic_records",
+                {
+                    "university_id": f"S07-{idx:03d}",
+                    "official_name": name,
+                    "normalized_name": name,
+                    "department_code": "CS",
+                    "provenance": "faculty",
+                },
+            )
+        token = identity._new_session(self.account)
+        headers = {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+        session = self.client.session
+        session["student_token"] = token
+        session.save()
+
+        config = {
+            **settings.MVP_CONFIG,
+            "academic_reads": True,
+            "record_directory_approval": "synthetic-directory-approval",
+        }
+        with self.settings(MVP_CONFIG=config):
+            p1_direct = academic.record_search(self.account, name="طالب بحث", page=1, directory=True)
+            self.assertEqual(25, len(p1_direct["items"]))
+            self.assertEqual(25, p1_direct["page_size"])
+            self.assertTrue(p1_direct["has_more"])
+
+            page1 = self.client.post(
+                "/api/v1/student/directory-search",
+                {"name": "طالب بحث", "page": 1},
+                content_type="application/json",
+                **headers,
+            )
+            self.assertEqual(200, page1.status_code)
+            self.assertEqual(25, len(page1.json()["items"]))
+
+            page2 = self.client.post(
+                "/api/v1/student/directory-search",
+                {"name": "طالب بحث", "page": 2},
+                content_type="application/json",
+                **headers,
+            )
+            self.assertEqual(200, page2.status_code)
+            self.assertEqual(1, len(page2.json()["items"]))
+
+            exact_api = self.client.post(
+                "/api/v1/student/directory-search",
+                {"university_id": "S07-026"},
+                content_type="application/json",
+                **headers,
+            )
+            self.assertEqual(200, exact_api.status_code)
+            self.assertEqual(1, len(exact_api.json()["items"]))
+            self.assertEqual({"official_name", "department", "provenance"}, set(exact_api.json()["items"][0]))
+            self.assertEqual("طالب بحث 026", exact_api.json()["items"][0]["official_name"])
+
+            exact_web = self.client.post("/record-search", {"university_id": "S07-026", "scope": "directory"})
+            self.assertEqual(200, exact_web.status_code)
+            self.assertIn("طالب بحث 026", exact_web.content.decode())
+
+            row = one("SELECT telegram_id FROM faheem_mvp.telegram_bindings WHERE account_id=%s", (self.account,))
+            tg_id = row["telegram_id"] if row else insert("telegram_bindings", {"account_id": self.account, "telegram_id": 707}, returning="telegram_id")
+            tg_search = command(tg_id, "/directory | university_id=S07-026")
+            self.assertIn("طالب بحث 026", tg_search)
 
     def test_tip_is_private_until_review_and_can_be_withdrawn(self):
         config = {**settings.MVP_CONFIG, "contribution_policy": "test-approval", "content_reads": True}
@@ -320,19 +523,32 @@ class AuditWorkflowTest(PublicationFixture, TestCase):
         self.assertIsNotNone(operations.operation_status(broken)["delivered_at"])
 
     def test_local_poll_accepts_the_same_durable_updates_as_webhook(self):
-        response = {"update_id": 421, "message": {"from": {"id": 42, "is_bot": False},
-                    "chat": {"id": 42, "type": "private"}, "text": "/help"}}
-        config = {**settings.MVP_CONFIG, "telegram_token": "fixture-live", "telegram_polling_token": "fixture-local"}
-        with self.settings(DEBUG=True, MVP_CONFIG=config):
+        token = callback_token(42, "/stats")
+        msg = {"update_id": 421, "message": {"from": {"id": 42, "is_bot": False},
+               "chat": {"id": 42, "type": "private"}, "text": "/help"}}
+        cb = {"update_id": 422, "callback_query": {"id": "cb-poll", "from": {"id": 42, "is_bot": False},
+              "message": {"chat": {"id": 42, "type": "private"}}, "data": token}}
+        config = {**settings.MVP_CONFIG, "telegram_token": "fixture-live", "telegram_polling_token": "fixture-local",
+                  "telegram_secret": "synthetic-secret"}
+        with self.settings(DEBUG=True, MVP_PUBLIC_URL="https://faheem.invalid", MVP_CONFIG=config):
             with patch("apps.mvp.management.commands.mvp.Telegram") as client:
                 bot = client.return_value
-                bot.call.side_effect = [{"ok": True, "result": {"url": ""}}, {"ok": True, "result": [response, response]}]
+                bot.call.side_effect = [
+                    {"ok": True, "result": {"url": ""}},
+                    {"ok": True, "result": [msg, msg, cb]},
+                    {"ok": True},
+                ]
                 poll_telegram(once=True)
-                client.assert_called_once_with("fixture-local")
-                bot.message.assert_called_once()
-        receipt = one("SELECT completed_at,payload FROM faheem_mvp.telegram_updates WHERE update_id=421")
-        self.assertIsNotNone(receipt["completed_at"])
-        self.assertEqual("", receipt["payload"])
+                client.assert_called_with("fixture-local")
+                self.assertEqual(["message", "callback_query"], bot.call.call_args_list[1].args[1]["allowed_updates"])
+                bot.answer_callback.assert_called_once_with("cb-poll", None, show_alert=False)
+                self.assertEqual(2, bot.message.call_count)
+                self.assertEqual("Webhook installed.", call_command("mvp", "telegram-webhook", "install"))
+                self.assertEqual(["message", "callback_query"], bot.call.call_args_list[2].args[1]["allowed_updates"])
+        for update_id in (421, 422):
+            receipt = one("SELECT completed_at,payload FROM faheem_mvp.telegram_updates WHERE update_id=%s", (update_id,))
+            self.assertIsNotNone(receipt["completed_at"])
+            self.assertEqual("", receipt["payload"])
 
     def test_managed_repair_swaps_only_the_copy_and_records_old_provider(self):
         revision, _ = self.observe("marks", 1)
@@ -504,3 +720,111 @@ class AuditWorkflowTest(PublicationFixture, TestCase):
                     self.assertEqual("/v1/validate-pdf", validator.call_args.args[1])
             self.assertEqual(1, content.catalogue()["total"])
             self.assertEqual(2, content.catalogue(archive=True)["total"])
+
+    def test_policy_supersession_rollback_and_promotion_override_enforce_scope_and_audit(self):
+        config = {**settings.MVP_CONFIG, "policy_activation": True, "open_academic_year": 2025, "academic_reads": True}
+        insert("telegram_admins", {"telegram_id": 44, "role": "admin", "scopes": json_value(["operations"])})
+        base_rules = {"pass_mark": 60, "eligible_session_orders": [1], "include_missing_attempts": False,
+                      "promotion_limit": 4, "assistance": []}
+        base_payload = {"version": "pol-v1", "first_year": 2025, "last_year": 2026,
+                        "authority_ref": "decree-v1", "citation": "Council 1", "rules": base_rules}
+        with self.settings(MVP_CONFIG=config):
+            v1_id = command(42, "/stage_policy " + json.dumps(base_payload)).split()[-1]
+            command(42, f"/activate_policy {v1_id} decree-v1")
+
+            # Non-policy admin is forbidden from rolling back or overriding promotion limits.
+            with self.assertRaises(Rejected):
+                command(44, f"/rollback_policy {v1_id} rb-auth ERR_RB")
+            with self.assertRaises(Rejected):
+                command(44, "/promotion_override 2025 6 YEAR_Y_LIMIT ov-auth")
+
+            # Active policy rules and authority cannot be edited in SQL.
+            with self.assertRaises(DatabaseError), transaction.atomic():
+                execute("UPDATE faheem_mvp.academic_policies SET authority_ref='tampered' WHERE id=%s", (v1_id,))
+
+            # Overlapping un-superseded policy cannot activate.
+            conflict_payload = {**base_payload, "version": "pol-conflict", "authority_ref": "decree-conflict"}
+            conflict_id = command(42, "/stage_policy " + json.dumps(conflict_payload)).split()[-1]
+            with self.assertRaisesMessage(Rejected, "POLICY_PERIOD_CONFLICT"):
+                command(42, f"/activate_policy {conflict_id} decree-conflict")
+
+            # Explicit supersession previews rule diff and supersedes v1 without mutating v1 rules/authority.
+            v2_rules = {**base_rules, "promotion_limit": 5}
+            v2_payload = {**base_payload, "version": "pol-v2", "authority_ref": "decree-v2",
+                          "supersedes_version": "pol-v1", "rules": v2_rules}
+            v2_id = command(42, "/stage_policy " + json.dumps(v2_payload)).split()[-1]
+            preview = json.loads(command(42, f"/policy {v2_id}"))
+            self.assertIn("promotion_limit", preview["changed_rules"])
+            self.assertEqual(5, preview["rule_diffs"]["promotion_limit"]["after"])
+            self.assertEqual("decree-v1", preview["prior_authority_ref"])
+            command(42, f"/activate_policy {v2_id} decree-v2")
+            self.assertIsNotNone(one("SELECT superseded_at FROM faheem_mvp.academic_policies WHERE id=%s", (v1_id,))["superseded_at"])
+
+            # Audited rollback marks v2 rolled back and restores immutable v1 cleanly.
+            reply = command(42, f"/rollback_policy {v2_id} rollback-proof POLICY_REVERTED")
+            self.assertIn("استعادة النسخة السابقة", reply)
+            v1_row = one("SELECT superseded_at,authority_ref FROM faheem_mvp.academic_policies WHERE id=%s", (v1_id,))
+            v2_row = one("SELECT rolled_back_at FROM faheem_mvp.academic_policies WHERE id=%s", (v2_id,))
+            self.assertIsNone(v1_row["superseded_at"])
+            self.assertIsNotNone(v2_row["rolled_back_at"])
+            events = query("SELECT event_type,authority_ref,prior_authority_ref FROM faheem_mvp.academic_policy_events ORDER BY id")
+            self.assertEqual(["activated", "superseded", "rolled_back"], [row["event_type"] for row in events])
+            self.assertIn("policy_superseded", command(42, "/audit"))
+            self.assertIn("policy_rolled_back", command(42, "/audit"))
+
+    def test_s08_role_revocation_purges_callbacks_and_recovery_revokes_sessions(self):
+        from ..telegram import callback_token
+        command(42, "/admin 91 operations")
+        cb_token = callback_token(91, "/stats")
+        self.assertEqual(1, one("SELECT count(*) AS total FROM faheem_mvp.telegram_callbacks WHERE telegram_id=91")["total"])
+        command(42, "/admin 91 disable")
+        self.assertEqual(0, one("SELECT count(*) AS total FROM faheem_mvp.telegram_callbacks WHERE telegram_id=91")["total"])
+        with self.assertRaises(Rejected):
+            command(91, "/stats")
+        self.assertTrue(cb_token)
+
+        insert("telegram_bindings", {"account_id": self.account, "telegram_id": 42})
+        identity._new_session(self.account)
+        self.assertGreaterEqual(one("SELECT count(*) AS total FROM faheem_mvp.student_sessions WHERE account_id=%s", (self.account,))["total"], 1)
+        callback_token(42, "/audit")
+
+        command(42, "/recovery_approver 101 enable appr-1")
+        command(42, "/recovery_approver 102 enable appr-2")
+        req_reply = command(101, "/request_recovery 42 420 rec-proof")
+        rec_id = req_reply.split()[-1]
+        self.assertEqual("تم تسجيل الموافقة.", command(101, f"/recover {rec_id}"))
+        self.assertEqual("تم الاسترداد.", command(102, f"/recover {rec_id}"))
+        self.assertFalse(one("SELECT active FROM faheem_mvp.telegram_admins WHERE telegram_id=42")["active"])
+        self.assertTrue(one("SELECT active FROM faheem_mvp.telegram_admins WHERE telegram_id=420")["active"])
+        self.assertEqual(0, one("SELECT count(*) AS total FROM faheem_mvp.student_sessions WHERE account_id=%s", (self.account,))["total"])
+        self.assertEqual(0, one("SELECT count(*) AS total FROM faheem_mvp.telegram_callbacks WHERE telegram_id=42")["total"])
+
+    def test_s08_alert_aggregation_window_manual_resend_audit_and_partial_dispositions(self):
+        from ..operations import dispatch_events, operation_status, resend, send_alerts
+        from ..publication import emit
+
+        insert("telegram_admins", {"telegram_id": 4242, "role": "admin", "scopes": json_value(["alerts"])})
+        emit("AdministrativeNotificationRequired", "s08-agg-1", {"code": "PROCESSING_DELAYED"})
+        emit("AdministrativeNotificationRequired", "s08-agg-2", {"code": "DRIVE_SCAN_DELAYED"})
+        send = Mock(side_effect=["failed", "sent"])
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "alert_window_minutes": 10}):
+            dispatch_events()
+            send_alerts(send)
+            self.assertEqual(0, send.call_count)
+            execute("UPDATE faheem_mvp.notification_attempts SET updated_at=now()-interval '15 minutes' WHERE telegram_id=4242")
+            send_alerts(send)
+            self.assertEqual(1, send.call_count)
+            self.assertIn("تأخّر معالجة ملف العلامات · 1", send.call_args_list[0].args[1])
+            self.assertIn("تعذّرت مزامنة أحد المصادر · 1", send.call_args_list[0].args[1])
+
+            failed_id = one("SELECT id FROM faheem_mvp.notification_attempts WHERE telegram_id=4242 AND state='failed' LIMIT 1")["id"]
+            resend(42, failed_id, "MANUAL_RETRY_PROOF")
+            send_alerts(send)
+            self.assertEqual(2, send.call_count)
+            audit_out = command(42, "/registration_audit action=alert_manual_resend_requested")
+            self.assertIn("alert_manual_resend_requested", audit_out)
+
+        self.observe("s08-marks", 1)
+        job = self.prepare()
+        status_data = operation_status(str(job["id"]))
+        self.assertIn("row_dispositions", status_data)

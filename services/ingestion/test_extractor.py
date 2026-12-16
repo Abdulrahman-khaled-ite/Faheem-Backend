@@ -1,10 +1,22 @@
+import base64
 import hashlib
+import hmac
+import json
+import os
+import threading
+import time
 import unittest
 from copy import deepcopy
+from http.server import HTTPServer
+from secrets import token_hex
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import pymupdf
 
 from extractor import extract, validate_teaching_pdf
+import server
+from services.service_auth import response_signature
 
 
 def sample(first_title="Course CS01", pages=2, *, shifts=None):
@@ -94,6 +106,120 @@ class DigitalMarksTests(unittest.TestCase):
             attached = document.tobytes()
         with self.assertRaisesRegex(ValueError, "TEACHING_PDF_UNSAFE"):
             validate_teaching_pdf(hashlib.sha256(attached).hexdigest(), attached)
+
+    def test_image_only_and_repeated_header_classification_with_document_summary(self):
+        from extractor import text_key
+
+        self.assertEqual("احمد الاحصاء 123", text_key("أحمد  الاحـصاء  ١٢٣"))
+        with pymupdf.open() as document:
+            document.new_page(width=550, height=300)
+            image_only = document.tobytes()
+        blocked = extract({"pdf_digest": hashlib.sha256(image_only).hexdigest()}, PROFILE, image_only)
+        self.assertFalse(blocked["context_verified"])
+        self.assertEqual([], blocked["rows"])
+        self.assertEqual("IMAGE_ONLY_PDF_UNSUPPORTED", blocked["document_summary"]["failure_reason"])
+        self.assertFalse(blocked["document_summary"]["text_layer"])
+
+        with pymupdf.open() as document:
+            for number in range(2):
+                page = document.new_page(width=550, height=300)
+                for point, text in [
+                    ((20, 20), "Course CS01"), ((20, 40), "2025-2026"),
+                    ((20, 60), "Session 1"), ((300, 80), "Official final"),
+                    ((22, 109), "Exam"), ((110, 109), "Student Name"), ((310, 109), "Official final"),
+                    ((22, 139), "123"), ((110, 139), "Synthetic Student"), ((310, 139), "85" if number == 0 else "bad"),
+                ]:
+                    page.insert_text(point, text, fontsize=10)
+            pdf = document.tobytes()
+        result = extract({"pdf_digest": hashlib.sha256(pdf).hexdigest()}, PROFILE, pdf)
+        self.assertTrue(result["context_verified"])
+        self.assertEqual([85, None], [row["mark"] for row in result["rows"]])
+        self.assertEqual("unreadable", result["rows"][1]["state"])
+        self.assertEqual(2, result["document_summary"]["repeated_headers"])
+        self.assertEqual(1, result["document_summary"]["rows_valid"])
+        self.assertEqual(1, result["document_summary"]["rows_unreadable"])
+
+    def test_q197_async_job_status_and_artifact_endpoints(self):
+        token = "synthetic-q197-test-token"
+        previous_token = os.environ.get("FAHEEM_INGESTION_TOKEN")
+        os.environ["FAHEEM_INGESTION_TOKEN"] = token
+        httpd = HTTPServer(("127.0.0.1", 0), server.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{httpd.server_port}"
+
+            def post(path, payload):
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                ts, nonce = str(int(time.time())), token_hex(16)
+                digest = hashlib.sha256(raw).hexdigest()
+                sig = hmac.digest(token.encode(), f"faheem-v1:request:POST:{path}:{ts}:{nonce}:{digest}".encode(), "sha256").hex()
+                req = Request(base + path, data=raw, method="POST", headers={
+                    "Authorization": f"Faheem-v1 {ts}.{nonce}.{sig}", "Content-Type": "application/json",
+                })
+                try:
+                    with urlopen(req, timeout=5) as resp:
+                        body = resp.read()
+                        expected = response_signature(token, path, nonce, resp.status, body)
+                        self.assertEqual(expected, resp.headers["X-Faheem-Response-Signature"])
+                        return resp.status, body
+                except HTTPError as err:
+                    return err.code, err.read()
+
+            with self.assertRaises(HTTPError) as unsigned_err:
+                urlopen(Request(base + "/v1/extract/jobs", data=b"{}", method="POST"), timeout=5)
+            self.assertEqual(403, unsigned_err.exception.code)
+
+            pdf = sample()
+            pdf_digest = hashlib.sha256(pdf).hexdigest()
+            profile_digest = hashlib.sha256(json.dumps(PROFILE, separators=(",", ":")).encode()).hexdigest()
+            start_payload = {
+                "schema_version": "1.0", "job_id": "job-q197-1", "attempt": 1,
+                "correlation_id": "corr-1", "revision_id": 11, "profile_id": "p1",
+                "profile_digest": profile_digest, "pdf_digest": pdf_digest,
+                "profile": PROFILE, "pdf": base64.b64encode(pdf).decode("ascii"),
+            }
+            st, body = post("/v1/extract/jobs", start_payload)
+            self.assertEqual(202, st)
+            self.assertEqual("corr-1", json.loads(body)["correlation_id"])
+
+            # Idempotent replay returns 202; mismatched correlation returns 409.
+            st2, _ = post("/v1/extract/jobs", start_payload)
+            self.assertEqual(202, st2)
+            conflict_status, _ = post("/v1/extract/jobs", {**start_payload, "correlation_id": "corr-other"})
+            self.assertEqual(409, conflict_status)
+
+            status_data = None
+            for _ in range(40):
+                st_code, st_body = post("/v1/extract/status", {
+                    "schema_version": "1.0", "job_id": "job-q197-1", "attempt": 1, "correlation_id": "corr-1",
+                })
+                self.assertEqual(200, st_code)
+                status_data = json.loads(st_body)
+                if status_data["status"] == "completed":
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(status_data)
+            self.assertEqual("completed", status_data["status"])
+
+            art_code, art_bytes = post("/v1/extract/artifact", {
+                "schema_version": "1.0", "job_id": "job-q197-1", "attempt": 1, "correlation_id": "corr-1",
+                "artifact_ref": status_data["artifact_ref"], "artifact_digest": status_data["artifact_digest"],
+            })
+            self.assertEqual(200, art_code)
+            self.assertEqual(status_data["artifact_digest"], hashlib.sha256(art_bytes).hexdigest())
+            manifest = json.loads(art_bytes)
+            self.assertEqual("corr-1", manifest["correlation_id"])
+            self.assertEqual(profile_digest, manifest["profile_digest"])
+            self.assertTrue(manifest["context_verified"])
+            self.assertEqual([0, 74], [row["mark"] for row in manifest["rows"]])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            if previous_token is None:
+                os.environ.pop("FAHEEM_INGESTION_TOKEN", None)
+            else:
+                os.environ["FAHEEM_INGESTION_TOKEN"] = previous_token
 
 
 if __name__ == "__main__":

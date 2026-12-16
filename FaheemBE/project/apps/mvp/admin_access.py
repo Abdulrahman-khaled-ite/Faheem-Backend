@@ -42,6 +42,7 @@ def set_admin(actor, target, scopes):
         ON CONFLICT (telegram_id) DO UPDATE SET role='admin',scopes=excluded.scopes,active=excluded.active
         WHERE telegram_admins.role<>'super_admin'
     """, (target, json_value(list(dict.fromkeys(scopes))), bool(scopes)))
+    execute("DELETE FROM faheem_mvp.telegram_callbacks WHERE telegram_id=%s AND consumed_at IS NULL", (target,))
     audit("admin_permissions_changed", actor, target)
 
 
@@ -54,6 +55,8 @@ def set_recovery_approver(actor, target, enabled, evidence):
         ON CONFLICT (telegram_id) DO UPDATE SET evidence_ref=excluded.evidence_ref,active=excluded.active,
           qualified_at=CASE WHEN recovery_approvers.active<>excluded.active THEN now() ELSE recovery_approvers.qualified_at END
     """, (target, evidence, enabled))
+    if not enabled:
+        execute("DELETE FROM faheem_mvp.telegram_callbacks WHERE telegram_id=%s AND consumed_at IS NULL", (target,))
     audit("recovery_approver_enrolled" if enabled else "recovery_approver_revoked", actor, target, evidence)
 
 
@@ -105,6 +108,12 @@ def approve_recovery(actor, recovery_id):
         ON CONFLICT (telegram_id) DO UPDATE SET role='super_admin',scopes='[]',active=true
     """, (recovery["new_telegram_id"],))
     execute("UPDATE faheem_mvp.admin_recoveries SET applied_at=now() WHERE id=%s", (recovery_id,))
+    execute("DELETE FROM faheem_mvp.telegram_callbacks WHERE telegram_id=%s AND consumed_at IS NULL",
+            (recovery["old_telegram_id"],))
+    execute("""
+        DELETE FROM faheem_mvp.student_sessions s USING faheem_mvp.telegram_bindings b
+        WHERE b.account_id=s.account_id AND b.telegram_id=%s
+    """, (recovery["old_telegram_id"],))
     audit("admin_recovery_applied", actor, recovery_id, recovery["evidence_ref"])
     return "applied"
 

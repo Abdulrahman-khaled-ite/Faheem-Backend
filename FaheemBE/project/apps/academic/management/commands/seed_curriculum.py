@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from django.conf import settings
 from django.core.management.base import BaseCommand
 from apps.academic.models import Course, AcademicYear, ExamSession
 
@@ -37,7 +38,10 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS("✔ تم إنشاء السنوات والدورات الامتحانية بنجاح."))
 
         # 2. قراءة ملف المنهاج
-        json_path = Path("D:/antigravity Projects/Faheem/تزبيط درايف/curriculum_complete.json")
+        repo_root = settings.BASE_DIR.parents[1]
+        json_path = repo_root / "reference_data" / "تزبيط درايف" / "curriculum_complete.json"
+        if not json_path.exists():
+            json_path = repo_root / "تزبيط درايف" / "curriculum_complete.json"
         if not json_path.exists():
             self.stderr.write(f"ملف المنهاج غير موجود في: {json_path}")
             return

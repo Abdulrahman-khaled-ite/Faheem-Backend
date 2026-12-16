@@ -9,7 +9,7 @@ from django.urls import path
 from django.views.decorators.http import require_GET
 from rest_framework.serializers import ChoiceField, IntegerField, RegexField
 
-from . import academic, content, identity, reports
+from . import academic, content, identity, publication, reports
 from .api_urls import library_filters, record_filters, resource_filters, resource_page_url
 from .http import available, checked_params, integer, text, web
 from .support import Rejected, config, digest, encoded, one, query, require
@@ -46,11 +46,23 @@ def home(request, invalid_login=False):
             request.session.pop("student_token", None)
     profile = identity.profile(account) if account is not None else None
     results = None
+    selected_filters = {}
     if account and config("academic_reads"):
-        page = checked_params(request.GET, page=integer(required=False)).get("page", 1)
-        results = academic.student_results_page(account, page=page)
+        filters = checked_params(request.GET, page=integer(required=False),
+                                 course_id=integer(required=False), academic_year_id=integer(required=False))
+        selected_filters = {
+            "course_id": filters.get("course_id"),
+            "academic_year_id": filters.get("academic_year_id"),
+        }
+        results = academic.student_results_page(
+            account, course=selected_filters["course_id"], year=selected_filters["academic_year_id"],
+            page=filters.get("page", 1),
+        )
     periods = [(year, list(rows)) for year, rows in groupby(results["attempts"], lambda row: row["academic_year"])] if results else []
+    courses = query("SELECT id,name FROM faheem_mvp.courses ORDER BY name,id") if account and config("academic_reads") else []
+    years = query("SELECT id,label FROM faheem_mvp.academic_years ORDER BY start_year DESC") if account and config("academic_reads") else []
     return _page(request, "student", {"profile": profile, "academic": results, "periods": periods,
+        "result_filters": selected_filters, "result_courses": courses, "result_years": years,
         "telegram_code": request.session.pop("telegram_code", None), "claim_requested": request.session.pop("claim_requested", False),
         "telegram_bound": bool(profile and identity.bound_telegram(account)), "invalid_login": invalid_login},
         status=401 if invalid_login else 200)
@@ -171,9 +183,41 @@ def register(request):
     if request.method == "GET":
         return _page(request, "registration", {"pending": pending})
     require(pending, 422)
-    data = checked_params(request.POST, name=text(150), password=text(72, trim_whitespace=False),
-                          proof=text(150, trim_whitespace=False))
-    token = identity.register(pending["phone"], data["name"], data["password"], pending["challenge"], data["proof"])
+    if request.POST.get("action") == "find_candidates":
+        data = checked_params(
+            request.POST,
+            name=text(150),
+            year=IntegerField(min_value=1900, max_value=2200),
+            university_id=text(64, required=False, allow_blank=True),
+            proof=text(150, required=False, allow_blank=True, trim_whitespace=False),
+        )
+        options = identity.preactivation_candidates(
+            pending["challenge"], data["name"], data["year"], data.get("university_id") or None,
+            phone=pending["phone"], proof=data.get("proof") or None,
+        )
+        pending = {**pending, "name": data["name"], "verified": True}
+        request.session["registration"] = pending
+        return _page(request, "registration", {
+            "pending": pending, "options": options, "searched": True,
+            "year": data["year"], "university_id": data.get("university_id", ""),
+        })
+    data = checked_params(
+        request.POST,
+        name=text(150),
+        password=text(72, trim_whitespace=False),
+        proof=text(150, required=False, allow_blank=True, trim_whitespace=False),
+        record_mode=ChoiceField(choices=["provisional", "candidate"], required=False, allow_blank=True),
+        default_mode=ChoiceField(choices=["provisional"], required=False, allow_blank=True),
+        candidate=RegexField(r"\A[a-f0-9]{64}\Z", required=False, allow_blank=True, trim_whitespace=False),
+    )
+    selected = data.get("candidate") or None
+    mode = "candidate" if selected and not data.get("record_mode") else (data.get("record_mode") or data.get("default_mode") or None)
+    token = identity.register(
+        pending["phone"], data["name"], data["password"], pending["challenge"],
+        data.get("proof") or None,
+        record_mode=mode,
+        candidate=selected,
+    )
     request.session.pop("registration", None)
     return _set_session(request, token)
 
@@ -190,9 +234,39 @@ def telegram_register(request):
     require(config("phone_verifier_approval"), 503)
     if request.method == "GET":
         return _page(request, "registration", {"telegram_onboarding": True})
-    data = checked_params(request.POST, token=text(64, min_length=64, trim_whitespace=False),
-                          name=text(150), password=text(72, trim_whitespace=False))
-    return _set_session(request, identity.finish_telegram_registration(**data))
+    if request.POST.get("action") == "find_candidates":
+        data = checked_params(
+            request.POST,
+            token=text(64, min_length=64, trim_whitespace=False),
+            name=text(150),
+            year=IntegerField(min_value=1900, max_value=2200),
+            university_id=text(64, required=False, allow_blank=True),
+        )
+        options = identity.preactivation_candidates(
+            data["token"], data["name"], data["year"], data.get("university_id") or None,
+            telegram_onboarding=True,
+        )
+        return _page(request, "registration", {
+            "telegram_onboarding": True, "options": options, "searched": True,
+            "token": data["token"], "name": data["name"], "year": data["year"],
+            "university_id": data.get("university_id", ""),
+        })
+    data = checked_params(
+        request.POST,
+        token=text(64, min_length=64, trim_whitespace=False),
+        name=text(150),
+        password=text(72, trim_whitespace=False),
+        record_mode=ChoiceField(choices=["provisional", "candidate"], required=False, allow_blank=True),
+        default_mode=ChoiceField(choices=["provisional"], required=False, allow_blank=True),
+        candidate=RegexField(r"\A[a-f0-9]{64}\Z", required=False, allow_blank=True, trim_whitespace=False),
+    )
+    selected = data.get("candidate") or None
+    mode = "candidate" if selected and not data.get("record_mode") else (data.get("record_mode") or data.get("default_mode") or None)
+    return _set_session(request, identity.finish_telegram_registration(
+        data["token"], data["name"], data["password"],
+        record_mode=mode,
+        candidate=selected,
+    ))
 
 
 @web(["GET"])
@@ -224,12 +298,16 @@ def library(request):
 
     for year in navigation["study_years"]:
         year["url"] = browse_url(study_year=year["id"], course_id=None, academic_year_id=None)
+        year["count"] = navigation["branch_counts"]["study_years"].get(str(year["id"]), 0)
     for course in navigation["courses"]:
         course["url"] = browse_url(study_year=course["study_year"], course_id=course["id"], academic_year_id=None)
+        course["count"] = navigation["branch_counts"]["courses"].get(str(course["id"]), 0)
     for year in navigation["academic_years"]:
         year["url"] = browse_url(academic_year_id=year["id"])
+        year["count"] = navigation["branch_counts"]["academic_years"].get(str(year["id"]), 0)
     for material in data["data"]:
         material["type_label"] = content.MATERIAL_TYPES[material["category"]]
+        material["source_label"] = content.SOURCE_CLASSES.get(material["source_class"], material["attribution"])
     return _page(request, "library", {"items": data["data"], "previous_url": previous_url,
         "next_url": next_url, "search": request.GET.get("q", ""), "filters": filters, "study_years": range(1, 6),
         "navigation": navigation, "material_types": content.MATERIAL_TYPES,
@@ -275,6 +353,12 @@ def _pdf(raw, filename, inline=False):
 def download(request, material):
     _student(request)
     return _pdf(content.download_material(material), "faheem-resource.pdf", inline=request.GET.get("preview") == "1")
+
+
+@web(["GET"], "marks-source-download", 30)
+def marks_source(request, scope):
+    return _pdf(publication.download_marks_source(_student(request), scope), f"faheem-marks-{scope}.pdf",
+                inline=request.GET.get("preview") == "1")
 
 
 def report_data(account, scope=None):
@@ -339,9 +423,9 @@ def my_tips(request):
     require(config("contribution_policy"), 503)
     if request.method == "POST":
         data = checked_params(request.POST, course=IntegerField(min_value=1, max_value=2**63 - 1),
-                              year=IntegerField(min_value=1900, max_value=2200), rights=text(150),
+                              year=IntegerField(min_value=1900, max_value=2200, required=False), rights=text(150),
                               title=text(150), body=text(2000))
-        content.create_tip(account, **data)
+        content.create_tip(account, data["course"], data.get("year"), data["rights"], data["title"], data["body"])
         return redirect("student_my_tips")
     return _page(request, "my_tips", {"tips": content.owned_tips(account),
         "courses": query("SELECT id,name FROM faheem_mvp.courses ORDER BY name,id"),
@@ -365,6 +449,8 @@ def zanqa(request, course):
     filters = resource_filters(request.GET)
     catalogue = content.resources(course, academic_year=filters.get("academic_year_id"), search=filters.get("q", ""),
                                   page=filters.get("page", 1))
+    for item in catalogue["items"]:
+        item["zanqa_section_label"] = content.ZANQA_SECTIONS.get(item.get("zanqa_section"))
     selected = one("SELECT name FROM faheem_mvp.courses WHERE id=%s", (course,))
     require(selected, 404)
     return _page(request, "zanqa", {"items": catalogue["items"], "tips": content.published_tips(course),
@@ -373,12 +459,36 @@ def zanqa(request, course):
         "next_url": resource_page_url(request, catalogue["next"])})
 
 
-@web(["GET"])
+@web(["GET", "POST"], "software", 8)
 def software(request):
-    _student(request)
+    account = _student(request)
+    if request.method == "POST":
+        data = checked_params(
+            request.POST,
+            course_id=IntegerField(min_value=1, max_value=2**63 - 1),
+            title=text(150),
+            url=text(300),
+            description=text(500, required=False, allow_blank=True),
+            platform=text(100, required=False, allow_blank=True),
+            version=text(100, required=False, allow_blank=True),
+            requirements=text(500, required=False, allow_blank=True),
+            setup_steps=text(3000),
+            academic_year=IntegerField(min_value=1900, max_value=2200, required=False),
+        )
+        steps = [line.strip() for line in data["setup_steps"].splitlines() if line.strip()]
+        content.submit_software_guide(
+            account, data["course_id"], data["title"], data["url"], data.get("description", ""),
+            platform=data.get("platform") or None, version=data.get("version") or None,
+            requirements=data.get("requirements") or None, setup_steps=steps,
+            academic_year=data.get("academic_year"),
+        )
+        request.session["software_submitted"] = True
+        return redirect("student_software")
     filters = resource_filters(request.GET, software=True)
     catalogue = content.resources(filters.get("course_id"), "software", search=filters.get("q", ""), page=filters.get("page", 1))
     return _page(request, "software", {"items": catalogue["items"], "course_choices": content.software_courses(),
+        "courses": query("SELECT id,name FROM faheem_mvp.courses ORDER BY name,id"),
+        "submitted": request.session.pop("software_submitted", False),
         "resource_filters": filters, "previous_url": resource_page_url(request, catalogue["previous"]),
         "next_url": resource_page_url(request, catalogue["next"])})
 
@@ -402,6 +512,11 @@ def request_guide(request, course):
 @web(["GET"])
 def guide(request, guide_id):
     return _page(request, "guide", {"guide": content.guide_detail(_student(request), guide_id)})
+
+
+@web(["POST"], "web-guide", 8)
+def refresh_guide(request, guide_id):
+    return redirect("student_guide", guide_id=content.refresh_guide(_student(request), guide_id))
 
 
 urlpatterns = [
@@ -430,10 +545,12 @@ urlpatterns = [
     path("library/<uuid:material>/report", report_material, name="student_material_report"),
     path("report", report, name="student_report"),
     path("report/<int:scope>", report, name="student_scope_report"),
+    path("results/<int:scope>/source", marks_source, name="student_marks_source"),
     path("report/telegram", request_telegram_report, name="student_request_telegram_report"),
     path("report/<int:scope>/telegram", request_telegram_report, name="student_request_scope_telegram_report"),
     path("report/telegram/<uuid:report_id>", report_status, name="student_report_status"),
     path("zanqa/<int:course>", zanqa, name="student_zanqa"),
     path("zanqa/<int:course>/guide", request_guide, name="student_request_guide"),
     path("guide/<uuid:guide_id>", guide, name="student_guide"),
+    path("guide/<uuid:guide_id>/refresh", refresh_guide, name="student_guide_refresh"),
 ]

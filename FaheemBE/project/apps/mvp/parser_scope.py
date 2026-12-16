@@ -10,14 +10,17 @@ def profile_digest(schema):
     return digest(encoded(schema))
 
 
-def scope_context(scope_id, schema):
+def scope_context(scope_id, schema, *, expected_study_year=None):
     scope = one("""
-        SELECT s.course_id,c.name,c.code,y.label AS calendar_year,e.label AS session
+        SELECT s.course_id,c.name,c.code,c.original_study_year_id,y.label AS calendar_year,e.label AS session
         FROM faheem_mvp.publication_scopes s JOIN faheem_mvp.courses c ON c.id=s.course_id
         JOIN faheem_mvp.academic_years y ON y.id=s.academic_year_id
         JOIN faheem_mvp.exam_sessions e ON e.id=s.exam_session_id WHERE s.id=%s
     """, (scope_id,))
     require(scope and isinstance(schema, dict), 422, "PARSER_SCOPE_INVALID")
+    study_year = schema.get("study_year", expected_study_year)
+    if study_year is not None:
+        require(type(study_year) is int and study_year == scope["original_study_year_id"], 422, "PARSER_STUDY_YEAR_MISMATCH")
     fields = schema.get("context")
     require(isinstance(fields, dict) and set(fields) == {"course", "calendar_year", "session", "final_column"}
             and all(isinstance(field, dict) and isinstance(field.get("text"), str) and arabic_key(field["text"])
@@ -41,10 +44,12 @@ def _profile_contexts(scope, schema):
     if "layouts" not in schema:
         return {None: scope_context(scope, schema)}
     layouts = schema["layouts"]
-    require(set(schema) == {"layouts"} and isinstance(layouts, dict) and 1 <= len(layouts) <= 8
+    study_year = schema.get("study_year")
+    require(set(schema) <= {"layouts", "study_year"} and isinstance(layouts, dict) and 1 <= len(layouts) <= 8
+            and (study_year is None or type(study_year) is int)
             and all(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", key) for key in layouts),
             422, "PARSER_LAYOUTS_INVALID")
-    return {key: scope_context(scope, layout) for key, layout in layouts.items()}
+    return {key: scope_context(scope, layout, expected_study_year=study_year) for key, layout in layouts.items()}
 
 
 @transaction.atomic

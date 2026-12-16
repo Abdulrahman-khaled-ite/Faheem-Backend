@@ -1,3 +1,4 @@
+{% load mvp_format %}
 {% if periods %}
     <section aria-labelledby="academic-status-title">
         <h2 id="academic-status-title">تقييم الأعوام الأكاديمية</h2>
@@ -6,6 +7,8 @@
                 <li>
                     <strong><bdi>{{ period.label }}</bdi></strong>
                     {% if period.updating %} · قيد التحديث
+                    {% elif period.result.state == 'blocked' %} · يتطلب مراجعة القواعد والاعتماد
+                    {% elif period.result.academic_outcome == 'passed_with_assistance' %} · ناجح بالمساعدة
                     {% elif period.result.promotion == 'pass' %} · ناجح
                     {% elif period.result.promotion == 'promoted' %} · منقول
                     {% elif period.result.promotion == 'fail' %} · راسب
@@ -13,11 +16,13 @@
                     {% endif %}
                     {% if period.policy_version %} · إصدار القواعد <bdi>{{ period.policy_version }}</bdi>{% endif %}
                     {% if period.result.carried_courses %} · عدد المقررات المحمولة <bdi>{{ period.result.carried_courses|length }}</bdi>{% endif %}
-                    {% if period.result.cumulative %} · تراكمي <bdi>{{ period.result.cumulative }}%</bdi>{% endif %}
+                    {% if period.result.cumulative != None %} · تراكمي <bdi>{{ period.result.cumulative|percentage }}</bdi>
+                    {% elif period.result.state == 'evaluated' %} · تراكمي غير متاح
+                    {% endif %}
                     {% if period.carried %}<p>المقررات المحمولة · {{ period.carried|join:"، " }}</p>{% endif %}
                     {% if period.updating %}<p>آخر تقييم محسوب في <bdi>{{ period.computed_at|date:"Y-m-d" }}</bdi></p>{% endif %}
                     {% for study, average in period.result.annual.items %}
-                        {% if average %}<p>معدل مقررات السنة {{ study }} · <bdi>{{ average }}%</bdi></p>{% endif %}
+                        {% if average != None %}<p>معدل مقررات السنة {{ study }} · <bdi>{{ average|percentage }}</bdi></p>{% endif %}
                     {% endfor %}
                     {% if period.outstanding %}<p>مقررات لم تُجتز · {{ period.outstanding|join:"، " }}</p>{% endif %}
                     {% if period.unattempted %}<p>مقررات بلا محاولة مؤهلة · {{ period.unattempted|join:"، " }}</p>{% endif %}

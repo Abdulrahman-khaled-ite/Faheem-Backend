@@ -134,7 +134,7 @@ def webhook(action):
     if parts.scheme != "https" or not parts.hostname or not config("telegram_secret"):
         raise CommandError("Configure the approved HTTPS URL and webhook secret.")
     result = telegram.call("setWebhook", {"url": url, "secret_token": config("telegram_secret"),
-                                          "allowed_updates": ["message"]}) or {}
+                                          "allowed_updates": ["message", "callback_query"]}) or {}
     if result.get("ok") is not True:
         raise CommandError("Webhook setup unavailable.")
     return "Webhook installed."
@@ -150,7 +150,8 @@ def poll_telegram(*, once=False):
         raise CommandError("Choose a local test bot without an installed webhook.")
     offset = 0
     while not recovery_held():
-        response = telegram.call("getUpdates", {"offset": offset, "timeout": 5, "allowed_updates": ["message"]}) or {}
+        response = telegram.call("getUpdates", {"offset": offset, "timeout": 5,
+                                              "allowed_updates": ["message", "callback_query"]}) or {}
         if response.get("ok") is not True:
             if once:
                 raise CommandError("Local Telegram polling is unavailable.")
@@ -178,8 +179,11 @@ class Command(BaseCommand):
         admin = commands.add_parser("bootstrap-admin")
         admin.add_argument("telegram_id", type=int)
         admin.add_argument("evidence")
-        for action in ("reference-import", "roster-import", "enrollment-import", "stage-policy", "register-profile",
-                       "register-root", "pilot-verify"):
+        for action in ("reference-import", "roster-import", "enrollment-import"):
+            import_parser = commands.add_parser(action)
+            import_parser.add_argument("file", type=Path)
+            import_parser.add_argument("--dry-run", action="store_true")
+        for action in ("stage-policy", "register-profile", "register-root", "pilot-verify"):
             commands.add_parser(action).add_argument("file", type=Path)
         checkpoint = commands.add_parser("checkpoint")
         checkpoint.add_argument("--verify", type=Path)
@@ -239,11 +243,16 @@ class Command(BaseCommand):
                         raise CommandError("The published scope differs from expected pilot evidence.")
                     return encoded(result)
                 if action == "reference-import":
-                    return encoded(reference.import_catalogue(payload, digest(raw)))
+                    fn = reference.preview_catalogue if options.get("dry_run") else reference.import_catalogue
+                    return encoded(fn(payload, digest(raw)))
                 if action == "roster-import":
+                    if options.get("dry_run"):
+                        return encoded(reference.preview_roster(payload, digest(raw)))
                     count = reference.import_roster(payload, digest(raw))
                     return f"New annual identities: {count}"
                 if action == "enrollment-import":
+                    if options.get("dry_run"):
+                        return encoded(reference.preview_enrollments(payload, digest(raw)))
                     return f"Updated enrollment records: {reference.import_enrollments(payload, digest(raw))}"
                 if action == "register-profile":
                     parser_scope.register_profile(payload)

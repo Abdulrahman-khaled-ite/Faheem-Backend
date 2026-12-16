@@ -6,14 +6,46 @@
 <header class="page-heading"><h1>إنشاء حساب طالب</h1></header>
 <section class="sheet sign-in">
     {% if telegram_onboarding %}
+        {% if can_search_candidates %}
+            <form action="{% url 'student_telegram_register' %}" method="post">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="find_candidates">
+                <label for="search-token">رمز إتمام التسجيل</label>
+                <input id="search-token" name="token" dir="ltr" autocomplete="one-time-code" minlength="64" maxlength="64" value="{{ token|default:'' }}" required>
+                <label for="search-name">الاسم الكامل للبحث</label>
+                <input id="search-name" name="name" autocomplete="name" maxlength="150" value="{{ name|default:'' }}" required>
+                <label for="tg-academic-year">سنة بداية العام الأكاديمي</label>
+                <input id="tg-academic-year" name="year" type="number" min="1900" max="2200" value="{{ year|default:'' }}" required>
+                <label for="tg-university-id">الرقم الجامعي (اختياري)</label>
+                <input id="tg-university-id" name="university_id" maxlength="64" dir="ltr" value="{{ university_id|default:'' }}">
+                <button class="second" type="submit">البحث عن سجل رسمي قبل إنشاء الحساب</button>
+            </form>
+        {% endif %}
         <form action="{% url 'student_telegram_register' %}" method="post">
             {% csrf_token %}
             <label for="token">رمز إتمام التسجيل من محادثتك الخاصة مع بوت فهيم</label>
-            <input id="token" name="token" dir="ltr" autocomplete="one-time-code" minlength="64" maxlength="64" required>
+            <input id="token" name="token" dir="ltr" autocomplete="one-time-code" minlength="64" maxlength="64" value="{{ token|default:'' }}" required>
             <label for="telegram-name">الاسم الكامل</label>
-            <input id="telegram-name" name="name" autocomplete="name" maxlength="150" required>
+            <input id="telegram-name" name="name" autocomplete="name" maxlength="150" value="{{ name|default:'' }}" required>
             <label for="telegram-password">كلمة المرور</label>
             <input id="telegram-password" name="password" type="password" autocomplete="new-password" minlength="12" maxlength="72" required>
+            {% if searched and not options %}<p role="status">لم يُعثر على سجل مطابق. يمكنك المتابعة بسجل مؤقت.</p>{% endif %}
+            {% if can_claim %}
+                <input type="hidden" name="default_mode" value="provisional">
+                <fieldset>
+                    <legend>الربط الأكاديمي عند التفعيل</legend>
+                    <label for="tg-provisional">
+                        <input id="tg-provisional" type="radio" name="candidate" value="" {% if not options %}checked{% endif %}>
+                        إنشاء سجل مؤقت بالاسم المسجّل
+                    </label>
+                    {% for item in options %}
+                        <label for="tg-cand-{{ forloop.counter }}">
+                            <input id="tg-cand-{{ forloop.counter }}" type="radio" name="candidate" value="{{ item.candidate }}">
+                            {{ item.official_name }} · <bdi>{{ item.academic_year }}</bdi>{% if item.department %} · {{ item.department }}{% endif %}
+                        </label>
+                    {% endfor %}
+                </fieldset>
+            {% endif %}
             <button type="submit">إنشاء الحساب وربطه بتيليغرام</button>
         </form>
     {% else %}
@@ -24,14 +56,50 @@
         <button type="submit">بدء التحقق من الهاتف</button>
     </form>
     {% if pending %}
+        {% if can_search_candidates %}
+            <form action="{% url 'student_register' %}" method="post">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="find_candidates">
+                <label for="web-search-name">الاسم الكامل للبحث</label>
+                <input id="web-search-name" name="name" autocomplete="name" maxlength="150" value="{{ pending.name|default:'' }}" required>
+                {% if not pending.verified %}
+                    <label for="web-search-proof">رمز التحقق</label>
+                    <input id="web-search-proof" name="proof" autocomplete="one-time-code" maxlength="150" required>
+                {% endif %}
+                <label for="web-academic-year">سنة بداية العام الأكاديمي</label>
+                <input id="web-academic-year" name="year" type="number" min="1900" max="2200" value="{{ year|default:'' }}" required>
+                <label for="web-university-id">الرقم الجامعي (اختياري)</label>
+                <input id="web-university-id" name="university_id" maxlength="64" dir="ltr" value="{{ university_id|default:'' }}">
+                <button class="second" type="submit">البحث عن سجل رسمي قبل إنشاء الحساب</button>
+            </form>
+        {% endif %}
         <form action="{% url 'student_register' %}" method="post">
             {% csrf_token %}
             <label for="name">الاسم الكامل</label>
-            <input id="name" name="name" autocomplete="name" maxlength="150" required>
-            <label for="proof">رمز التحقق</label>
-            <input id="proof" name="proof" autocomplete="one-time-code" maxlength="150" required>
+            <input id="name" name="name" autocomplete="name" maxlength="150" value="{{ pending.name|default:'' }}" required>
+            {% if not pending.verified %}
+                <label for="proof">رمز التحقق</label>
+                <input id="proof" name="proof" autocomplete="one-time-code" maxlength="150" required>
+            {% endif %}
             <label for="password">كلمة المرور</label>
             <input id="password" name="password" type="password" autocomplete="new-password" minlength="12" required>
+            {% if searched and not options %}<p role="status">لم يُعثر على سجل مطابق. يمكنك المتابعة بسجل مؤقت.</p>{% endif %}
+            {% if can_claim %}
+                <input type="hidden" name="default_mode" value="provisional">
+                <fieldset>
+                    <legend>الربط الأكاديمي عند التفعيل</legend>
+                    <label for="web-provisional">
+                        <input id="web-provisional" type="radio" name="candidate" value="" {% if not options %}checked{% endif %}>
+                        إنشاء سجل مؤقت بالاسم المسجّل
+                    </label>
+                    {% for item in options %}
+                        <label for="web-cand-{{ forloop.counter }}">
+                            <input id="web-cand-{{ forloop.counter }}" type="radio" name="candidate" value="{{ item.candidate }}">
+                            {{ item.official_name }} · <bdi>{{ item.academic_year }}</bdi>{% if item.department %} · {{ item.department }}{% endif %}
+                        </label>
+                    {% endfor %}
+                </fieldset>
+            {% endif %}
             <button type="submit">إنشاء الحساب</button>
         </form>
     {% endif %}

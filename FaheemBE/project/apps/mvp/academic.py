@@ -1,12 +1,13 @@
 import hmac
 import re
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from uuid import uuid4
 
 from django.conf import settings
 from django.db import transaction
+from django.utils.timezone import now
 from rest_framework import serializers as s
 
 from .identity import EVIDENCE, audit, student_query
@@ -15,6 +16,7 @@ from .support import arabic_key, config, digest, digits, encoded, execute, inser
 
 
 RESULTS_PAGE_SIZE = 50
+RECORD_SEARCH_PAGE_SIZE = 25
 EVALUATION_BATCH_SIZE = 50
 
 
@@ -53,9 +55,11 @@ def student_results(account, course=None, year=None, *, session_token=None):
     # A single statement keeps publication versions and evaluation state on the same database snapshot.
     rows = student_query(f"""
         WITH linked AS (
-            SELECT r.id,r.official_name,r.provenance,p.input_revision,p.computed_revision,p.result,p.computed_at
+            SELECT r.id,r.official_name,r.provenance,d.name AS department,
+                   p.input_revision,p.computed_revision,p.result,p.computed_at
             FROM faheem_mvp.academic_account_links l
             JOIN faheem_mvp.academic_records r ON r.id=l.academic_record_id
+            LEFT JOIN faheem_mvp.departments d ON d.code=r.department_code
             LEFT JOIN faheem_mvp.derived_academic_states p ON p.academic_record_id=r.id AND r.provenance='faculty'
             WHERE l.account_id=(SELECT account_id FROM request_account) AND l.ended_at IS NULL AND r.replaced_by IS NULL
         ), published AS ({_PUBLISHED_RESULTS_SQL}), pending AS (
@@ -86,7 +90,7 @@ def student_results(account, course=None, year=None, *, session_token=None):
         FROM linked
     """, (course, course, year, year, course, course, year, year), account=account, session_token=session_token)
     linked = rows[0] if rows else None
-    record = {key: linked[key] for key in ("id", "official_name", "provenance")} if linked else None
+    record = {key: linked[key] for key in ("id", "official_name", "provenance", "department")} if linked else None
     projection = linked if linked and linked["input_revision"] is not None else None
     results = (linked and linked["attempts"]) or []
     pending = (linked and linked["pending"]) or []
@@ -107,15 +111,19 @@ def student_results(account, course=None, year=None, *, session_token=None):
         period["updating"] = period["input_revision"] != projection["input_revision"]
         value = period["result"]
         if period["updating"]:
-            value.pop("effective_courses", None)
+            for key_name in ("effective_courses", "effective_course_details", "actual_pass_periods", "attempts_history"):
+                value.pop(key_name, None)
         for label, key in (("carried", "carried_courses"), ("outstanding", "outstanding_courses"), ("unattempted", "never_attempted")):
             period[label] = [course_names[course] for course in value.get(key, []) if course in course_names]
         period["course_attempts"] = [{"name": course_names[int(key)], "count": count,
                                       "assisted": key in value.get("assisted_attempts", {})}
                                      for key, count in value.get("attempt_counts", {}).items() if int(key) in course_names]
     if projection and projection["result"] and not fresh:
-        projection["result"].pop("effective_courses", None)
-    return {"record": record, "attempts": results, "pending": pending, "progress": progress_series(results),
+        for key_name in ("effective_courses", "effective_course_details", "actual_pass_periods", "attempts_history"):
+            projection["result"].pop(key_name, None)
+    return {"record": record, "attempts": results, "pending": pending,
+            "progress": progress_series(results, periods),
+            "study_year_extrema": study_year_extrema(results),
             "academic_periods": periods,
             "summary": {"highest": max(numeric, default=None), "lowest": min(numeric, default=None)},
             "evaluation": {"state": "current" if fresh else "pending",
@@ -124,30 +132,85 @@ def student_results(account, course=None, year=None, *, session_token=None):
                            "previous_result": projection["result"] if projection and not fresh else None}}
 
 
-def mean(marks):
+def _decimal_mean(marks):
     if not marks:
         return None
-    return str((Decimal(sum(marks)) / len(marks)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return Decimal(sum(marks)) / Decimal(len(marks))
 
 
-def progress_series(results):
+def format_percentage(value, *, include_symbol=True):
+    """Format a 0-100 numeric ratio to two decimal places after full-precision division."""
+    if value is None:
+        return None
+    amount = value if isinstance(value, Decimal) else Decimal(str(value))
+    require(Decimal("0") <= amount <= Decimal("100"), 422, "PERCENTAGE_OUT_OF_RANGE")
+    rounded = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return f"{rounded}%" if include_symbol else str(rounded)
+
+
+def mean(marks):
+    return format_percentage(_decimal_mean(marks), include_symbol=False)
+
+
+def study_year_extrema(results):
+    by_year = defaultdict(dict)
+    for row in results:
+        if row["final_mark"] is not None:
+            by_year[row["study_year"]].setdefault(row["course_id"], (row["course"], row["final_mark"]))
+    extrema = []
+    for study_year in sorted(by_year):
+        items = list(by_year[study_year].values())
+        high = max(mark for _, mark in items)
+        low = min(mark for _, mark in items)
+        extrema.append({
+            "study_year": study_year,
+            "highest": {"mark": high, "courses": sorted({name for name, mark in items if mark == high})},
+            "lowest": {"mark": low, "courses": sorted({name for name, mark in items if mark == low})},
+        })
+    return extrema
+
+
+def progress_series(results, periods=None):
     years = {}
     for row in results:
         if row["final_mark"] is not None:
             entry = years.setdefault(row["academic_year"], {})
             entry.setdefault(row["course_id"], row["final_mark"])
-    return [{"year": year, "mean": mean(list(grades.values())), "highest": max(grades.values()),
-             "lowest": min(grades.values()), "courses": len(grades)}
-            for year, grades in sorted(years.items())]
+    period_by_label = {p["label"]: p for p in (periods or ())}
+    series = []
+    for year, grades in sorted(years.items()):
+        marks = list(grades.values())
+        period = period_by_label.get(year)
+        period_res = period["result"] if (period and not period.get("updating") and period["result"]) else {}
+        carried_list = period_res.get("carried_courses") if period_res.get("state") == "evaluated" else None
+        effective = period_res.get("effective_courses") or {}
+        passed_count = (sum(1 for row in effective.values() if row.get("outcome", "").startswith("passed"))
+                        if effective and period_res.get("state") == "evaluated" else None)
+        series.append({
+            "year": year,
+            "mean": mean(marks),
+            "percentage": format_percentage(_decimal_mean(marks)),
+            "highest": max(marks),
+            "lowest": min(marks),
+            "courses": len(grades),
+            "passed_courses": passed_count,
+            "carried_courses": len(carried_list) if carried_list is not None else None,
+        })
+    return series
 
 
-def record_search(account, name="", year=None, exam=None, course=None, page=1, directory=False, *, session_token=None):
+def record_search(account, name="", year=None, exam=None, course=None, university_id=None,
+                  page=1, directory=False, *, session_token=None):
     require(config("academic_reads"), 503)
     normalized = arabic_key(name)
     require(1 <= page <= 1000 and len(name) <= 150, 422)
+    if university_id is not None:
+        university_id = university_id.strip() or None
+        if university_id is not None:
+            require(re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", university_id), 422)
     if directory:
         require(config("record_directory_approval"), 403)
-        require(len(normalized) >= 3 or exam is not None, 422)
+        require(len(normalized) >= 3 or exam is not None or university_id is not None, 422)
     if exam is not None:
         exam = digits(exam.strip())
         require(year is not None and re.fullmatch(r"[0-9]{1,32}", exam), 422)
@@ -160,22 +223,25 @@ def record_search(account, name="", year=None, exam=None, course=None, page=1, d
         SELECT r.id,r.official_name,r.provenance,d.name AS department
         FROM faheem_mvp.academic_records r LEFT JOIN faheem_mvp.departments d ON d.code=r.department_code
         WHERE r.replaced_by IS NULL AND {scope}
+        AND (%s::varchar IS NULL OR r.university_id=%s)
         AND r.normalized_name LIKE %s AND (%s::bigint IS NULL OR EXISTS (
             SELECT 1 FROM faheem_mvp.yearly_exam_identities i WHERE i.academic_record_id=r.id
             AND i.academic_year_id=%s AND (%s::text IS NULL OR i.exam_number=%s)))
         AND (%s::bigint IS NULL OR EXISTS (
             SELECT 1 FROM faheem_mvp.current_grades g JOIN faheem_mvp.publication_scopes s ON s.id=g.scope_id
             WHERE g.academic_record_id=r.id AND s.course_id=%s AND (%s::bigint IS NULL OR s.academic_year_id=%s)))
-        ORDER BY (r.normalized_name=%s) DESC,r.normalized_name,r.id LIMIT 11 OFFSET %s
-    """, (like_pattern(name) + "%", year, year, exam, exam, course, course, year, year, normalized, (page - 1) * 10),
+        ORDER BY (r.normalized_name=%s) DESC,r.normalized_name,r.id LIMIT %s OFFSET %s
+    """, (university_id, university_id, like_pattern(name) + "%", year, year, exam, exam,
+          course, course, year, year, normalized, RECORD_SEARCH_PAGE_SIZE + 1,
+          (page - 1) * RECORD_SEARCH_PAGE_SIZE),
         account=account, session_token=session_token)
     fields = ("official_name", "department", "provenance") if directory else ("id", "official_name", "provenance")
-    return {"items": [{key: row[key] for key in fields} for row in rows[:10]],
-            "page": page, "has_more": len(rows) > 10}
+    return {"items": [{key: row[key] for key in fields} for row in rows[:RECORD_SEARCH_PAGE_SIZE]],
+            "page": page, "page_size": RECORD_SEARCH_PAGE_SIZE, "has_more": len(rows) > RECORD_SEARCH_PAGE_SIZE}
 
 
-def own_record_search(account, name="", year=None, exam=None, course=None):
-    return record_search(account, name, year, exam, course)["items"]
+def own_record_search(account, name="", year=None, exam=None, course=None, university_id=None):
+    return record_search(account, name, year, exam, course, university_id=university_id)["items"]
 
 
 def search_courses(value):
@@ -187,74 +253,369 @@ def search_courses(value):
     """, (like_pattern(value) + "%",))
 
 
+def _rule_in_scope(rule, academic_start_year, study_year, department):
+    if "first_year" in rule:
+        if academic_start_year is None or not (rule["first_year"] <= academic_start_year <= rule["last_year"]):
+            return False
+    if "study_years" in rule and study_year not in rule["study_years"]:
+        return False
+    if "departments" in rule and department not in rule["departments"]:
+        return False
+    return True
+
+
+def _promotion_limit_for_period(rules, academic_start_year, study_year, department):
+    default_limit = rules.get("_promotion_limit_default", rules["promotion_limit"])
+    used_limit = rules["promotion_limit"]
+    override_meta = rules.get("_promotion_override")
+    if override_meta is None:
+        for item in rules.get("promotion_overrides", ()):
+            if item["academic_year"] != academic_start_year:
+                continue
+            if "study_years" in item and study_year not in item["study_years"]:
+                continue
+            if "departments" in item and department not in item["departments"]:
+                continue
+            used_limit = item["limit"]
+            override_meta = {
+                "prior_limit": default_limit,
+                "override_limit": used_limit,
+                "reason": item["reason"],
+                "evidence_ref": item["authority_ref"],
+                "policy_version": rules.get("_policy_version"),
+            }
+            break
+    return used_limit, default_limit, override_meta
+
+
 def calculate(results, rules, curriculum, complete, *, period_rules=None, overrides=None, study_year=None,
-              previous_assistance=None, department=None, academic_start_year=None):
-    courses = {}
-    selected_scopes = {}
+              previous_assistance=None, department=None, academic_start_year=None, completeness=None):
+    def _sort_key(pair):
+        idx, attempt = pair
+        period_val = attempt.get("start_year") if attempt.get("start_year") is not None else attempt.get("academic_year_id")
+        order_val = attempt.get("official_order")
+        return (-(period_val if period_val is not None else 0), -(order_val if order_val is not None else 0), idx)
+
+    ordered = sorted(enumerate(results), key=_sort_key)
+    grouped_eligible = defaultdict(list)
+    attempts_history = defaultdict(list)
     counts = Counter()
     missing_policy = False
-    for attempt in results:
-        course, mark = attempt["course_id"], attempt["final_mark"]
-        applicable = rules if period_rules is None else period_rules.get(attempt["academic_year_id"])
-        if not applicable:
+    ambiguous_policy = False
+    ambiguous_order_courses = []
+
+    for _, attempt in ordered:
+        course = attempt["course_id"]
+        mark = attempt["final_mark"]
+        missing_reason = attempt.get("missing_reason")
+        applicable = rules if period_rules is None else period_rules.get(attempt.get("academic_year_id"))
+        history_entry = {
+            "scope_id": attempt.get("scope_id"),
+            "source_revision_id": attempt.get("source_revision_id"),
+            "publication_version": attempt.get("publication_version"),
+            "academic_year_id": attempt.get("academic_year_id"),
+            "academic_year": attempt.get("academic_year"),
+            "start_year": attempt.get("start_year"),
+            "exam_session_id": attempt.get("exam_session_id"),
+            "session": attempt.get("session"),
+            "official_order": attempt.get("official_order"),
+            "study_year": attempt["study_year"],
+            "mark": mark,
+            "missing_reason": missing_reason,
+            "eligible": False,
+            "selected": False,
+            "outcome": None,
+        }
+        if not applicable or applicable.get("_conflict"):
             missing_policy = True
+            if applicable and applicable.get("_conflict"):
+                ambiguous_policy = True
+            attempts_history[course].append(history_entry)
             continue
-        if (attempt["official_order"] not in applicable["eligible_session_orders"]
-                or (mark is None and not applicable["include_missing_attempts"])):
+        order = attempt.get("official_order")
+        if order not in applicable["eligible_session_orders"]:
+            attempts_history[course].append(history_entry)
             continue
+        absent_mode = applicable.get("absent_handling") or ("pending" if applicable["include_missing_attempts"] else "exclude")
+        if mark is None:
+            if missing_reason == "absent":
+                if absent_mode == "exclude":
+                    attempts_history[course].append(history_entry)
+                    continue
+                base_outcome = "failed" if absent_mode == "fail" else "pending"
+            elif applicable["include_missing_attempts"]:
+                base_outcome = "pending"
+            else:
+                attempts_history[course].append(history_entry)
+                continue
+        else:
+            base_outcome = "passed" if mark >= applicable["pass_mark"] else "failed"
+
+        history_entry["eligible"] = True
+        history_entry["outcome"] = base_outcome
         counts[course] += 1
-        if course in courses:
+        attempts_history[course].append(history_entry)
+        period_key = attempt.get("start_year") if attempt.get("start_year") is not None else attempt.get("academic_year_id")
+        grouped_eligible[course].append(((period_key, order), attempt, applicable, base_outcome, history_entry))
+
+    courses = {}
+    effective_course_details = {}
+    selected_scopes = {}
+    actual_pass_periods = {}
+    for course, eligible_rows in grouped_eligible.items():
+        if eligible_rows[0][0][1] is None or (len(eligible_rows) > 1 and eligible_rows[0][0] == eligible_rows[1][0]):
+            ambiguous_order_courses.append(course)
             continue
-        outcome = "pending" if mark is None else ("passed" if mark >= applicable["pass_mark"] else "failed")
+        _, attempt, applicable, outcome, history_entry = eligible_rows[0]
         scope = attempt.get("scope_id")
+        mark = attempt["final_mark"]
         if outcome == "failed" and scope is not None and (previous_assistance or {}).get(course) == scope:
             outcome = "passed_assistance"
+        history_entry["selected"] = True
+        history_entry["outcome"] = outcome
         selected_scopes[course] = scope
         courses[course] = {"study_year": attempt["study_year"], "mark": mark, "outcome": outcome}
+        effective_course_details[course] = {
+            "scope_id": scope,
+            "source_revision_id": attempt.get("source_revision_id"),
+            "publication_version": attempt.get("publication_version"),
+            "academic_year_id": attempt.get("academic_year_id"),
+            "academic_year": attempt.get("academic_year"),
+            "start_year": attempt.get("start_year"),
+            "exam_session_id": attempt.get("exam_session_id"),
+            "session": attempt.get("session"),
+            "official_order": attempt.get("official_order"),
+            "study_year": attempt["study_year"],
+            "mark": mark,
+            "missing_reason": attempt.get("missing_reason"),
+            "outcome": outcome,
+            "policy_version": applicable.get("_policy_version"),
+            "policy_authority_ref": applicable.get("_policy_authority_ref"),
+        }
+
     never = [course for course in curriculum if not counts[course]]
     failed = {course: row for course, row in courses.items() if row["outcome"] == "failed"}
     pending = any(row["outcome"] == "pending" for row in courses.values())
-    ready = bool(complete and curriculum and not never and not pending and not missing_policy)
+
+    completeness_defects = list((completeness or {}).get("defects", []))
+    if not curriculum and "CURRICULUM_MISSING" not in completeness_defects:
+        completeness_defects.append("CURRICULUM_MISSING")
+    if never and "CURRICULUM_COURSES_UNATTEMPTED" not in completeness_defects:
+        completeness_defects.append("CURRICULUM_COURSES_UNATTEMPTED")
+    if pending and "INCOMPLETE_ATTEMPTS" not in completeness_defects:
+        completeness_defects.append("INCOMPLETE_ATTEMPTS")
+
+    blocked = bool(missing_policy or ambiguous_policy or ambiguous_order_courses or (completeness and completeness.get("blocked")))
+    ready = bool(complete and curriculum and not never and not pending and not blocked)
+    blocking_reason = None
+    if blocked:
+        if ambiguous_order_courses:
+            blocking_reason = "OFFICIAL_ORDER_AMBIGUOUS"
+        elif ambiguous_policy:
+            blocking_reason = "POLICY_AUTHORITY_CONFLICT"
+        elif completeness and completeness.get("blocking_reason"):
+            blocking_reason = completeness["blocking_reason"]
+        elif missing_policy:
+            blocking_reason = "POLICY_AUTHORITY_MISSING"
+
+    readiness_state = "blocked" if blocked else ("ready" if ready else "pending")
+    state = "blocked" if blocked else ("evaluated" if ready else "pending")
+
     applied_authority = None
+    applied_assistance_scope = None
+    assisted_now = False
     if ready:
-        for rule in rules["assistance"]:
-            valid_year = "first_year" not in rule or (
-                academic_start_year is not None and rule["first_year"] <= academic_start_year <= rule["last_year"])
-            if (not valid_year or ("study_years" in rule and study_year not in rule["study_years"])
-                    or ("departments" in rule and department not in rule["departments"])):
+        ordered_assistance = sorted(
+            enumerate(rules["assistance"]),
+            key=lambda pair: (-pair[1].get("precedence", 100), pair[0]),
+        )
+        for _, rule in ordered_assistance:
+            if not _rule_in_scope(rule, academic_start_year, study_year, department):
                 continue
-            matching = [course for course, row in failed.items() if row["mark"] == rule["candidate_mark"]]
+            matching = [course for course, row in failed.items()
+                        if row["mark"] is not None and row["mark"] == rule["candidate_mark"]]
             if len(failed) == rule["outstanding"] and len(matching) == rule["courses"]:
                 for course in matching:
                     courses[course]["outcome"] = "passed_assistance"
+                    if course in effective_course_details:
+                        effective_course_details[course]["outcome"] = "passed_assistance"
+                    for item in attempts_history.get(course, ()):
+                        if item["selected"]:
+                            item["outcome"] = "passed_assistance"
                     failed.pop(course)
-                applied_authority = rule.get("authority_ref")
+                applied_authority = rule.get("authority_ref") or rules.get("_policy_authority_ref")
+                applied_assistance_scope = rule.get("scope", "standard")
+                assisted_now = True
                 break
-    accepted = [row for row in courses.values() if row["outcome"].startswith("passed")]
+
+    for course, detail in effective_course_details.items():
+        if detail["outcome"].startswith("passed"):
+            actual_pass_periods[course] = {
+                "academic_year_id": detail["academic_year_id"],
+                "academic_year": detail["academic_year"],
+                "start_year": detail["start_year"],
+                "session": detail["session"],
+                "official_order": detail["official_order"],
+                "original_study_year": detail["study_year"],
+            }
+
+    accepted = [row for row in courses.values() if row["outcome"].startswith("passed") and row["mark"] is not None]
     carried = set(failed)
     for course, include in (overrides or {}).items():
         if include:
             carried.add(course)
         else:
             carried.discard(course)
+
+    promotion_limit_used, promotion_limit_default, promotion_override = _promotion_limit_for_period(
+        rules, academic_start_year, study_year, department
+    )
+
     promotion = None
+    academic_outcome = None
+    assistance_status = None
+    carry_status = None
     if ready:
-        promotion = "pass" if not carried else ("promoted" if len(carried) <= rules["promotion_limit"] else "fail")
+        if not carried:
+            promotion = "pass"
+            academic_outcome = "passed_with_assistance" if assisted_now else "passed"
+            carry_status = "none"
+        elif len(carried) <= promotion_limit_used:
+            promotion = "promoted"
+            academic_outcome = "promoted"
+            carry_status = "within_limit"
+        else:
+            promotion = "fail"
+            academic_outcome = "failed"
+            carry_status = "exceeds_limit"
+        assistance_status = f"applied_{applied_assistance_scope}" if assisted_now else "not_applicable"
+
+    annual_decimals = {year: _decimal_mean([row["mark"] for row in accepted if row["study_year"] == year]) for year in range(1, 6)}
+    annual = {year: format_percentage(val, include_symbol=False) for year, val in annual_decimals.items()}
+    annual_percentages = {year: format_percentage(val) for year, val in annual_decimals.items()}
+    cumulative_decimal = _decimal_mean([row["mark"] for row in accepted])
+    cumulative = format_percentage(cumulative_decimal, include_symbol=False)
+    cumulative_percentage = format_percentage(cumulative_decimal)
+
     supplementary = rules.get("supplementary")
+    supp_in_scope = bool(ready and supplementary and _rule_in_scope(supplementary, academic_start_year, study_year, department))
+    if supplementary and ready and "study_years" in supplementary:
+        # Preserve prior behavior where study_year outside supplementary returns False when rule applies to year/dept.
+        supp_year_dept = True
+        if "first_year" in supplementary:
+            supp_year_dept = academic_start_year is not None and supplementary["first_year"] <= academic_start_year <= supplementary["last_year"]
+        if supp_year_dept and "departments" in supplementary:
+            supp_year_dept = department in supplementary["departments"]
+        if supp_year_dept:
+            supp_eligible = bool(supplementary["min_outstanding"] <= len(carried) <= supplementary["max_outstanding"]
+                                 and study_year in supplementary["study_years"])
+            supplementary_status = "eligible" if supp_eligible else "not_eligible"
+        else:
+            supp_eligible = None
+            supplementary_status = None
+    else:
+        supp_eligible = None
+        supplementary_status = None
+
     graduation = rules.get("graduation")
-    return {"state": "evaluated" if ready else "pending", "effective_courses": courses,
-            "attempt_counts": dict(counts), "never_attempted": never, "outstanding_courses": list(failed),
-            "assisted_attempts": {course: selected_scopes[course] for course, row in courses.items()
-                                  if row["outcome"] == "passed_assistance" and selected_scopes[course] is not None},
-            "carried_courses": sorted(carried), "missing_period_policy": missing_policy,
-            "assistance_authority": applied_authority,
-            "annual": {year: mean([row["mark"] for row in accepted if row["study_year"] == year]) for year in range(1, 6)},
-            "cumulative": mean([row["mark"] for row in accepted]), "promotion": promotion,
-            "supplementary_eligible": (supplementary["min_outstanding"] <= len(carried) <= supplementary["max_outstanding"]
-                                       and study_year in supplementary["study_years"]) if ready and supplementary else None,
-            "graduation_eligible": (study_year == graduation["final_study_year"] and not failed and not carried
-                                    and all(course in courses and courses[course]["outcome"].startswith("passed")
-                                            for course in curriculum)) if ready and graduation else None}
+    if graduation and ready:
+        grad_year_dept = True
+        if "first_year" in graduation:
+            grad_year_dept = academic_start_year is not None and graduation["first_year"] <= academic_start_year <= graduation["last_year"]
+        if grad_year_dept and "departments" in graduation:
+            grad_year_dept = department in graduation["departments"]
+        if grad_year_dept:
+            min_cum = graduation.get("min_cumulative")
+            max_carried = graduation.get("max_carried", 0)
+            grad_eligible = bool(
+                study_year == graduation["final_study_year"]
+                and len(failed) == 0
+                and len(carried) <= max_carried
+                and all(course in courses and courses[course]["outcome"].startswith("passed") for course in curriculum)
+                and (min_cum is None or (cumulative_decimal is not None and cumulative_decimal >= Decimal(str(min_cum))))
+            )
+            graduation_status = "eligible" if grad_eligible else "not_eligible"
+        else:
+            grad_eligible = None
+            graduation_status = None
+    else:
+        grad_eligible = None
+        graduation_status = None
+
+    eligible_marks = [row["mark"] for row in courses.values() if row["mark"] is not None]
+    extrema = {
+        "highest": max(eligible_marks, default=None),
+        "lowest": min(eligible_marks, default=None),
+        "per_study_year": {
+            year: {
+                "highest": max([row["mark"] for row in courses.values() if row["study_year"] == year and row["mark"] is not None], default=None),
+                "lowest": min([row["mark"] for row in courses.values() if row["study_year"] == year and row["mark"] is not None], default=None),
+            }
+            for year in range(1, 6)
+        },
+    }
+    chart = {
+        "annual": [
+            {
+                "study_year": year,
+                "average": annual[year],
+                "percentage": annual_percentages[year],
+                "courses": sum(1 for row in accepted if row["study_year"] == year),
+                "available": annual[year] is not None,
+            }
+            for year in range(1, 6)
+        ],
+        "cumulative": {
+            "average": cumulative,
+            "percentage": cumulative_percentage,
+            "courses": len(accepted),
+            "available": cumulative is not None,
+        },
+    }
+    source_revisions = sorted({detail["source_revision_id"] for detail in effective_course_details.values()
+                               if detail.get("source_revision_id") is not None})
+
+    return {
+        "state": state,
+        "readiness_state": readiness_state,
+        "completeness_defects": completeness_defects,
+        "blocking_reason": blocking_reason,
+        "ambiguous_order_courses": sorted(ambiguous_order_courses),
+        "effective_courses": courses,
+        "effective_course_details": effective_course_details,
+        "actual_pass_periods": actual_pass_periods,
+        "attempts_history": dict(attempts_history),
+        "attempt_counts": dict(counts),
+        "never_attempted": never,
+        "outstanding_courses": list(failed),
+        "assisted_attempts": {course: selected_scopes[course] for course, row in courses.items()
+                              if row["outcome"] == "passed_assistance" and selected_scopes[course] is not None},
+        "carried_courses": sorted(carried),
+        "missing_period_policy": missing_policy,
+        "ambiguous_period_policy": ambiguous_policy,
+        "assistance_authority": applied_authority,
+        "assistance_scope": applied_assistance_scope,
+        "assistance_status": assistance_status,
+        "academic_outcome": academic_outcome,
+        "carry_status": carry_status,
+        "promotion_limit_used": promotion_limit_used,
+        "promotion_limit_default": promotion_limit_default,
+        "promotion_override": promotion_override,
+        "annual": annual,
+        "annual_percentages": annual_percentages,
+        "cumulative": cumulative,
+        "cumulative_percentage": cumulative_percentage,
+        "extrema": extrema,
+        "chart": chart,
+        "source_revisions": source_revisions,
+        "promotion": promotion,
+        "supplementary_eligible": supp_eligible,
+        "supplementary_status": supplementary_status,
+        "supplementary_authority": supplementary.get("authority_ref") if supplementary else None,
+        "graduation_eligible": grad_eligible,
+        "graduation_status": graduation_status,
+        "graduation_authority": graduation.get("authority_ref") if graduation else None,
+    }
 
 
 def refresh_evaluation(record):
@@ -281,8 +642,10 @@ def refresh_evaluations(records, *, limit=None):
         return []
     records = [row["academic_record_id"] for row in projections]
     attempts = _by_record(query("""
-        SELECT g.academic_record_id,g.scope_id,g.publication_version,g.final_mark,s.course_id,s.academic_year_id,
-               c.original_study_year_id AS study_year,y.start_year,e.official_order
+        SELECT g.academic_record_id,g.scope_id,g.publication_version,g.final_mark,g.missing_reason,g.source_revision_id,
+               s.course_id,s.academic_year_id,s.exam_session_id,
+               c.original_study_year_id AS study_year,y.start_year,y.label AS academic_year,
+               e.label AS session,e.official_order
         FROM faheem_mvp.current_grades g JOIN faheem_mvp.publication_scopes s ON s.id=g.scope_id
         JOIN faheem_mvp.courses c ON c.id=s.course_id JOIN faheem_mvp.academic_years y ON y.id=s.academic_year_id
         JOIN faheem_mvp.exam_sessions e ON e.id=s.exam_session_id
@@ -296,11 +659,26 @@ def refresh_evaluations(records, *, limit=None):
             UNION
             SELECT academic_record_id,academic_year_id FROM faheem_mvp.year_end_inputs
             WHERE academic_record_id=ANY(%s::bigint[])
+        ), active_policies AS (
+            SELECT id,version,first_year,last_year,rules,authority_ref,citation,
+                   effective_from,effective_to,departments,study_years,precedence
+            FROM faheem_mvp.academic_policies
+            WHERE activated_at IS NOT NULL AND superseded_at IS NULL
+        ), active_overrides AS (
+            SELECT academic_year_id,id,policy_id,prior_limit,override_limit,study_years,departments,
+                   signer,reason,evidence_ref,retroactive,retroactivity_authority_ref,created_at
+            FROM faheem_mvp.promotion_limit_overrides
+            WHERE revoked_at IS NULL
         )
-        SELECT r.academic_record_id,y.id,y.start_year,e.study_year_id,e.completeness_ref,p.id AS policy_id,p.version,p.rules
+        SELECT r.academic_record_id,y.id,y.start_year,y.label AS academic_year,
+               e.study_year_id,e.completeness_ref,e.confirmed_at,
+               EXISTS (SELECT 1 FROM faheem_mvp.exam_sessions es WHERE es.academic_year_id=y.id) AS has_calendar,
+               COALESCE((SELECT json_agg(row_to_json(p) ORDER BY p.precedence DESC, p.id)
+                         FROM active_policies p WHERE y.start_year BETWEEN p.first_year AND p.last_year), '[]'::json) AS policies,
+               COALESCE((SELECT json_agg(row_to_json(o) ORDER BY o.id DESC)
+                         FROM active_overrides o WHERE o.academic_year_id=y.id), '[]'::json) AS promotion_overrides
         FROM record_years r JOIN faheem_mvp.academic_years y ON y.id=r.academic_year_id
         LEFT JOIN faheem_mvp.year_end_inputs e ON e.academic_year_id=y.id AND e.academic_record_id=r.academic_record_id
-        LEFT JOIN faheem_mvp.academic_policies p ON p.activated_at IS NOT NULL AND y.start_year BETWEEN p.first_year AND p.last_year
         ORDER BY r.academic_record_id,y.start_year
     """, (records, records)))
     curricula = _by_record(query("""
@@ -310,7 +688,8 @@ def refresh_evaluations(records, *, limit=None):
         WHERE r.id=ANY(%s::bigint[]) ORDER BY r.id,c.id
     """, (records,)))
     enrollments = _by_record(query("""
-        SELECT a.academic_record_id,a.scope_id,s.academic_year_id FROM faheem_mvp.assessment_enrollments a
+        SELECT a.academic_record_id,a.scope_id,s.academic_year_id,s.state AS scope_state
+        FROM faheem_mvp.assessment_enrollments a
         JOIN faheem_mvp.publication_scopes s ON s.id=a.scope_id WHERE a.academic_record_id=ANY(%s::bigint[])
         ORDER BY a.academic_record_id,a.scope_id
     """, (records,)))
@@ -341,43 +720,161 @@ def refresh_evaluations(records, *, limit=None):
                 policy_id=excluded.policy_id,input_revision=excluded.input_revision,result=excluded.result,computed_at=now()
         ), removed AS (
             DELETE FROM faheem_mvp.annual_academic_evaluations old USING projections p
-            WHERE old.academic_record_id=p.academic_record_id AND old.input_revision<>p.input_revision
+            JOIN faheem_mvp.derived_academic_states d ON d.academic_record_id=p.academic_record_id
+            WHERE old.academic_record_id=p.academic_record_id AND d.input_revision=p.input_revision
+              AND old.input_revision<>p.input_revision
               AND NOT EXISTS (SELECT 1 FROM evaluated e WHERE e.academic_record_id=old.academic_record_id
                 AND e.academic_year_id=old.academic_year_id)
         )
         UPDATE faheem_mvp.derived_academic_states d SET computed_revision=p.input_revision,
             input_fingerprint=p.fingerprint,result=p.result,computed_at=now()
-        FROM projections p WHERE d.academic_record_id=p.academic_record_id
+        FROM projections p WHERE d.academic_record_id=p.academic_record_id AND d.input_revision=p.input_revision
     """, (json_value(evaluated),))
     return records
+
+
+def _resolve_period_policy(period, department, study_year):
+    policies = period.get("policies") or []
+    matching = [
+        p for p in policies
+        if (p.get("departments") is None or (department is not None and department in p["departments"]))
+        and (p.get("study_years") is None or (study_year is not None and study_year in p["study_years"]))
+    ]
+    if matching:
+        top = max(p["precedence"] for p in matching)
+        winners = [p for p in matching if p["precedence"] == top]
+        if len(winners) > 1:
+            return None, "POLICY_AUTHORITY_CONFLICT"
+        return winners[0], None
+    if study_year is None and any(
+        p.get("departments") is None or (department is not None and department in p["departments"])
+        for p in policies
+    ):
+        return None, "YEAR_END_INPUT_PENDING"
+    return None, "POLICY_AUTHORITY_MISSING"
+
+
+def _evaluate_period_rules(chosen, period, department, study_year):
+    base_rules = chosen["rules"]
+    effective = {
+        **base_rules,
+        "_policy_version": chosen["version"],
+        "_policy_authority_ref": chosen.get("citation") or chosen["authority_ref"],
+        "_promotion_limit_default": base_rules["promotion_limit"],
+    }
+    for ov in period.get("promotion_overrides") or ():
+        if ov["policy_id"] != chosen["id"]:
+            continue
+        if ov.get("departments") is not None and (department is None or department not in ov["departments"]):
+            continue
+        if ov.get("study_years") is not None and (study_year is None or study_year not in ov["study_years"]):
+            continue
+        effective["promotion_limit"] = ov["override_limit"]
+        effective["_promotion_override"] = {
+            "id": ov["id"],
+            "prior_limit": ov["prior_limit"],
+            "override_limit": ov["override_limit"],
+            "signer": ov["signer"],
+            "reason": ov["reason"],
+            "evidence_ref": ov["evidence_ref"],
+            "policy_version": chosen["version"],
+            "retroactive": ov["retroactive"],
+            "retroactivity_authority_ref": ov["retroactivity_authority_ref"],
+        }
+        break
+    return effective
 
 
 def _evaluate_record(projection, results, periods, profile, enrollment, overrides):
     department = profile[0]["department_code"]
     curriculum = [{"id": row["id"], "original_study_year_id": row["original_study_year_id"]}
                   for row in profile if row["id"] is not None]
-    known_scopes = {row["scope_id"] for row in results if row["final_mark"] is not None}
-    period_rules = {period["id"]: period["rules"] for period in periods}
+    numeric_scopes = {row["scope_id"] for row in results if row["final_mark"] is not None}
+    absent_scopes = {row["scope_id"] for row in results if row.get("missing_reason") == "absent"}
+
+    resolved_policies = {}
+    period_rules = {}
+    for period in periods:
+        chosen, issue = _resolve_period_policy(period, department, period["study_year_id"])
+        resolved_policies[period["id"]] = (chosen, issue)
+        if chosen is not None:
+            period_rules[period["id"]] = _evaluate_period_rules(chosen, period, department, period["study_year_id"])
+        elif issue == "POLICY_AUTHORITY_CONFLICT":
+            period_rules[period["id"]] = {"_conflict": True}
+        else:
+            period_rules[period["id"]] = None
+
     revision = projection["input_revision"]
-    result = {"state": "policy_unavailable"}
+    result = {"state": "blocked", "readiness_state": "blocked", "blocking_reason": "POLICY_AUTHORITY_MISSING"}
     assistance = {}
     evaluated_periods = []
     for period in periods:
         period_id, study_year = period["id"], period["study_year_id"]
-        result = {"state": "policy_unavailable"}
-        if period["policy_id"]:
-            expected = {row["scope_id"] for row in enrollment if row["academic_year_id"] == period_id}
-            complete = period["completeness_ref"] and expected and expected <= known_scopes
+        chosen, issue = resolved_policies[period_id]
+        chosen_id = chosen["id"] if chosen else None
+        if chosen is not None:
+            effective_rules = period_rules[period_id]
+            settled_scopes = set(numeric_scopes)
+            if (effective_rules.get("absent_handling") == "fail"):
+                settled_scopes |= absent_scopes
+            period_enrollments = [row for row in enrollment if row["academic_year_id"] == period_id]
+            expected = {row["scope_id"] for row in period_enrollments}
+            scope_states = {row["scope_id"]: row["scope_state"] for row in period_enrollments}
+            defects = []
+            if not period["has_calendar"]:
+                defects.append("CALENDAR_INCOMPLETE")
+            if not period["completeness_ref"]:
+                defects.append("YEAR_END_INPUT_PENDING")
+            if not expected:
+                defects.append("ENROLLMENT_MISSING")
+            elif any(scope_states.get(sid) != "published" or sid not in settled_scopes for sid in expected):
+                defects.append("ENROLLED_MARKS_PENDING")
+            complete = bool(period["has_calendar"] and period["completeness_ref"] and expected and not (
+                any(scope_states.get(sid) != "published" or sid not in settled_scopes for sid in expected)
+            ))
             selected = [row for row in results if row["start_year"] <= period["start_year"]]
             effective_curriculum = [row["id"] for row in curriculum if row["original_study_year_id"] <= (study_year or 5)]
             active = {row["course_id"]: row["is_carried"] for row in overrides
-                      if row["academic_year_id"] == period_id and row["policy_id"] == period["policy_id"]}
-            result = calculate(selected, period["rules"], effective_curriculum, complete, period_rules=period_rules,
-                               overrides=active, study_year=study_year, previous_assistance=assistance,
-                               department=department, academic_start_year=period["start_year"])
+                      if row["academic_year_id"] == period_id and row["policy_id"] == chosen_id}
+            result = calculate(
+                selected,
+                effective_rules,
+                effective_curriculum,
+                complete,
+                period_rules=period_rules,
+                overrides=active,
+                study_year=study_year,
+                previous_assistance=assistance,
+                department=department,
+                academic_start_year=period["start_year"],
+                completeness={"defects": defects, "confirmed_at": period["confirmed_at"]},
+            )
             assistance = result["assisted_attempts"]
-            result["policy_version"] = period["version"]
-        evaluated_periods.append({"academic_year_id": period_id, "policy_id": period["policy_id"], "result": result})
+            result["policy_version"] = chosen["version"]
+            result["policy_authority_ref"] = chosen["authority_ref"]
+            result["policy_citation"] = chosen.get("citation") or chosen["authority_ref"]
+            result["input_revision"] = revision
+            result["completeness_confirmed_at"] = period["confirmed_at"]
+        elif issue == "YEAR_END_INPUT_PENDING":
+            result = {
+                "state": "pending",
+                "readiness_state": "pending",
+                "completeness_defects": ["YEAR_END_INPUT_PENDING"],
+                "blocking_reason": None,
+                "input_revision": revision,
+                "policy_version": None,
+            }
+        else:
+            result = {
+                "state": "blocked",
+                "readiness_state": "blocked",
+                "completeness_defects": [],
+                "blocking_reason": issue,
+                "authority_state": "conflict" if issue == "POLICY_AUTHORITY_CONFLICT" else "unavailable",
+                "input_revision": revision,
+                "policy_version": None,
+            }
+        evaluated_periods.append({"academic_year_id": period_id, "policy_id": chosen_id, "result": result})
     fingerprint = digest(encoded([revision, periods, curriculum, enrollment, overrides, results]))
     return {"academic_record_id": projection["academic_record_id"], "input_revision": revision,
             "fingerprint": fingerprint, "result": result, "periods": evaluated_periods}
@@ -449,7 +946,8 @@ def _course_ranking(scope_id):
         JOIN faheem_mvp.exam_sessions e ON e.id=s.exam_session_id
         LEFT JOIN faheem_mvp.publication_activity a ON a.scope_id=s.id WHERE s.id=%s
     """, """
-        SELECT r.id,g.final_mark::numeric AS score,b.published_at AS computed_at,FALSE AS stale,NULL::text AS evaluated_policy
+        SELECT r.id,g.final_mark::numeric AS score,b.published_at AS computed_at,FALSE AS stale,NULL::text AS evaluated_policy,
+               ARRAY[g.source_revision_id]::bigint[] AS source_revisions
         FROM board b JOIN faheem_mvp.current_grades g ON g.scope_id=b.id
         JOIN faheem_mvp.academic_records r ON r.id=g.academic_record_id
         WHERE b.publication_state='published' AND r.provenance='faculty' AND r.replaced_by IS NULL
@@ -459,7 +957,18 @@ def _course_ranking(scope_id):
 def _cohort_ranking(study_year, academic_start_year, department):
     return _ranked_rows("""
         SELECT target.study_year,target.department_code,dep.name AS department,COALESCE(y.start_year,target.academic_start_year)
-               AS academic_start_year,y.label AS academic_year,p.id AS active_policy,p.version AS policy_version
+               AS academic_start_year,y.label AS academic_year,
+               CASE WHEN (SELECT count(*) FROM faheem_mvp.academic_policies p
+                          WHERE p.activated_at IS NOT NULL AND p.superseded_at IS NULL
+                            AND y.start_year BETWEEN p.first_year AND p.last_year
+                            AND (target.department_code IS NULL OR p.departments IS NULL OR target.department_code = ANY(p.departments))
+                            AND (p.study_years IS NULL OR target.study_year = ANY(p.study_years)))=1
+                    THEN (SELECT p.version FROM faheem_mvp.academic_policies p
+                          WHERE p.activated_at IS NOT NULL AND p.superseded_at IS NULL
+                            AND y.start_year BETWEEN p.first_year AND p.last_year
+                            AND (target.department_code IS NULL OR p.departments IS NULL OR target.department_code = ANY(p.departments))
+                            AND (p.study_years IS NULL OR target.study_year = ANY(p.study_years)) LIMIT 1)
+               END AS policy_version
         FROM (VALUES (%s::smallint,%s::smallint,%s::text)) target(study_year,academic_start_year,department_code)
         LEFT JOIN faheem_mvp.departments dep ON dep.code=target.department_code
         LEFT JOIN faheem_mvp.academic_years y ON y.start_year=COALESCE(target.academic_start_year,(
@@ -471,20 +980,39 @@ def _cohort_ranking(study_year, academic_start_year, department):
             WHERE h.study_year_id=target.study_year AND r.provenance='faculty' AND r.replaced_by IS NULL
               AND (target.department_code IS NULL OR r.department_code=target.department_code)
         ))
-        LEFT JOIN faheem_mvp.academic_policies p ON p.activated_at IS NOT NULL AND y.start_year BETWEEN p.first_year AND p.last_year
     """, """
-        SELECT r.id,CASE WHEN e.policy_id=b.active_policy AND e.result->>'state'='evaluated'
-                   THEN ((e.result->'annual')->>b.study_year::text)::numeric END AS score,
-               e.computed_at, (b.active_policy IS NOT NULL AND (d.academic_record_id IS NULL
-                   OR d.computed_revision IS DISTINCT FROM d.input_revision
-                   OR e.input_revision IS DISTINCT FROM d.input_revision
-                   OR e.policy_id IS DISTINCT FROM b.active_policy)) AS stale,
-               b.policy_version AS evaluated_policy
+        SELECT r.id,
+               CASE WHEN pol.active_policy IS NOT NULL AND NOT pol.ambiguous AND e.policy_id=pol.active_policy
+                         AND e.result->>'state'='evaluated'
+                    THEN ((e.result->'annual')->>b.study_year::text)::numeric END AS score,
+               e.computed_at,
+               (pol.ambiguous OR (pol.active_policy IS NOT NULL AND (d.academic_record_id IS NULL
+                    OR d.computed_revision IS DISTINCT FROM d.input_revision
+                    OR e.input_revision IS DISTINCT FROM d.input_revision
+                    OR e.policy_id IS DISTINCT FROM pol.active_policy))) AS stale,
+               pol.active_policy_version AS evaluated_policy,
+               COALESCE(ARRAY(SELECT (jsonb_array_elements_text(e.result->'source_revisions'))::bigint),
+                        ARRAY[]::bigint[]) AS source_revisions
         FROM board b JOIN faheem_mvp.academic_years y ON y.start_year=b.academic_start_year
         JOIN faheem_mvp.year_end_inputs h ON h.academic_year_id=y.id AND h.study_year_id=b.study_year
         JOIN faheem_mvp.yearly_exam_identities i ON i.academic_year_id=h.academic_year_id
           AND i.academic_record_id=h.academic_record_id
         JOIN faheem_mvp.academic_records r ON r.id=h.academic_record_id
+        LEFT JOIN LATERAL (
+            WITH matched AS (
+                SELECT p.id,p.version,p.precedence
+                FROM faheem_mvp.academic_policies p
+                WHERE p.activated_at IS NOT NULL AND p.superseded_at IS NULL
+                  AND b.academic_start_year BETWEEN p.first_year AND p.last_year
+                  AND (p.departments IS NULL OR r.department_code = ANY(p.departments))
+                  AND (p.study_years IS NULL OR h.study_year_id = ANY(p.study_years))
+                ORDER BY p.precedence DESC,p.id
+            )
+            SELECT (SELECT id FROM matched LIMIT 1) AS active_policy,
+                   (SELECT version FROM matched LIMIT 1) AS active_policy_version,
+                   (SELECT count(*) > 1 AND min(precedence) = max(precedence)
+                    FROM (SELECT precedence FROM matched LIMIT 2) top_two) AS ambiguous
+        ) pol ON TRUE
         LEFT JOIN faheem_mvp.derived_academic_states d ON d.academic_record_id=r.id
         LEFT JOIN faheem_mvp.annual_academic_evaluations e ON e.academic_record_id=r.id AND e.academic_year_id=y.id
         WHERE r.provenance='faculty' AND r.replaced_by IS NULL
@@ -494,11 +1022,18 @@ def _cohort_ranking(study_year, academic_start_year, department):
 
 def _overall_ranking():
     return _ranked_rows("SELECT TRUE AS overall", """
-        SELECT r.id,CASE WHEN d.result->>'state'='evaluated' AND p.id IS NOT NULL
-                   THEN (d.result->>'cumulative')::numeric END AS score,
-               d.computed_at,(d.computed_revision IS DISTINCT FROM d.input_revision) AS stale,p.version AS evaluated_policy
+        SELECT r.id,
+               CASE WHEN d.result->>'state'='evaluated' AND p.id IS NOT NULL
+                    THEN (d.result->>'cumulative')::numeric END AS score,
+               d.computed_at,
+               (d.computed_revision IS DISTINCT FROM d.input_revision
+                OR (d.result IS NOT NULL AND d.result->>'policy_version' IS NOT NULL AND p.id IS NULL)) AS stale,
+               p.version AS evaluated_policy,
+               COALESCE(ARRAY(SELECT (jsonb_array_elements_text(d.result->'source_revisions'))::bigint),
+                        ARRAY[]::bigint[]) AS source_revisions
         FROM faheem_mvp.derived_academic_states d JOIN faheem_mvp.academic_records r ON r.id=d.academic_record_id
-        LEFT JOIN faheem_mvp.academic_policies p ON p.version=d.result->>'policy_version' AND p.activated_at IS NOT NULL
+        LEFT JOIN faheem_mvp.academic_policies p ON p.version=d.result->>'policy_version'
+            AND p.activated_at IS NOT NULL AND p.superseded_at IS NULL
         WHERE r.provenance='faculty' AND r.replaced_by IS NULL
     """, ())
 
@@ -508,11 +1043,15 @@ def _ranked_rows(board_sql, candidates_sql, parameters):
         WITH board AS ({board_sql}), candidates AS ({candidates_sql}), ranked AS (
             SELECT id,score,computed_at,rank() OVER (ORDER BY score DESC) AS position
             FROM candidates WHERE score IS NOT NULL AND NOT stale ORDER BY score DESC,id LIMIT 50
+        ), revisions AS (
+            SELECT DISTINCT rev FROM candidates c CROSS JOIN LATERAL unnest(c.source_revisions) AS rev
+            WHERE c.score IS NOT NULL AND NOT c.stale
         ), freshness AS (
             SELECT COALESCE(bool_or(stale),FALSE) AS evaluations_updating,
                    max(computed_at) FILTER (WHERE score IS NOT NULL AND NOT stale) AS evaluated_at,
                    array_agg(DISTINCT evaluated_policy ORDER BY evaluated_policy)
-                       FILTER (WHERE score IS NOT NULL AND NOT stale AND evaluated_policy IS NOT NULL) AS evaluated_policies
+                       FILTER (WHERE score IS NOT NULL AND NOT stale AND evaluated_policy IS NOT NULL) AS evaluated_policies,
+                   COALESCE((SELECT array_agg(rev ORDER BY rev) FROM revisions), ARRAY[]::bigint[]) AS source_revisions
             FROM candidates
         )
         SELECT board.*,freshness.*,ranked.id AS ranked_record,ranked.score,ranked.computed_at,ranked.position
@@ -548,7 +1087,8 @@ def ranking_board(scope, key):
     context = rows[0] if rows else {}
     items = [{"participant": hmac.digest(settings.SECRET_KEY.encode(), f"{scope}|{key}|{row['ranked_record']}".encode(),
                                         "sha256").hex()[:12], "position": row["position"],
-              "score": f"{row['score']:.2f}", "computed_at": row["computed_at"]} for row in rows if row["ranked_record"] is not None]
+              "score": format_percentage(row["score"], include_symbol=False),
+              "computed_at": row["computed_at"]} for row in rows if row["ranked_record"] is not None]
     if context.get("evaluations_updating") or context.get("publication_updating"):
         state = "updating"
     elif context.get("publication_state") == "pending":
@@ -556,9 +1096,17 @@ def ranking_board(scope, key):
     else:
         state = "ready" if items else "empty"
     fields = ("study_year", "department", "academic_start_year", "academic_year", "course", "session", "publication_version")
+    policy_versions = ([context["policy_version"]] if context.get("policy_version")
+                       else context.get("evaluated_policies") or [])
+    source_revisions = list(context.get("source_revisions") or [])
     return {"scope": scope, "key": key, "state": state, "ties": "competition", "items": items,
             "context": {field: context[field] for field in fields if context.get(field) is not None},
-            "policy_versions": [context["policy_version"]] if context.get("policy_version") else context.get("evaluated_policies") or [],
+            "policy_versions": policy_versions,
+            "eligibility_inputs": {
+                "policy_versions": policy_versions,
+                "source_revisions": source_revisions,
+                "provenance_digest": digest(encoded([policy_versions, source_revisions])),
+            },
             "as_of": context.get("published_at") or context.get("evaluated_at")}
 
 
@@ -570,9 +1118,20 @@ class Assistance(s.Serializer):
     outstanding = s.IntegerField(min_value=1, max_value=20)
     candidate_mark = s.IntegerField(min_value=0, max_value=99)
     courses = s.IntegerField(min_value=1, max_value=20)
+    scope = s.ChoiceField(choices=["standard", "exceptional"], required=False)
+    precedence = s.IntegerField(min_value=1, max_value=1000, required=False)
     authority_ref = s.RegexField(r"\A[A-Za-z0-9_.:/-]{1,150}\Z", required=False)
     first_year = s.IntegerField(min_value=1900, max_value=2200, required=False)
     last_year = s.IntegerField(min_value=1900, max_value=2200, required=False)
+    study_years = s.ListField(child=s.IntegerField(min_value=1, max_value=5), min_length=1, max_length=5, required=False)
+    departments = s.ListField(child=s.RegexField(r"\A[A-Za-z0-9_-]{1,32}\Z"), min_length=1, max_length=30, required=False)
+
+
+class PromotionRuleOverride(s.Serializer):
+    academic_year = s.IntegerField(min_value=1900, max_value=2200)
+    limit = s.IntegerField(min_value=0, max_value=20)
+    reason = s.RegexField(r"\A[A-Z_]{3,60}\Z")
+    authority_ref = s.RegexField(r"\A[A-Za-z0-9_.:/-]{1,150}\Z")
     study_years = s.ListField(child=s.IntegerField(min_value=1, max_value=5), min_length=1, max_length=5, required=False)
     departments = s.ListField(child=s.RegexField(r"\A[A-Za-z0-9_-]{1,32}\Z"), min_length=1, max_length=30, required=False)
 
@@ -581,17 +1140,29 @@ class Supplementary(s.Serializer):
     min_outstanding = s.IntegerField(min_value=1, max_value=20)
     max_outstanding = s.IntegerField(min_value=1, max_value=20)
     study_years = s.ListField(child=s.IntegerField(min_value=1, max_value=5), min_length=1, max_length=5)
+    departments = s.ListField(child=s.RegexField(r"\A[A-Za-z0-9_-]{1,32}\Z"), min_length=1, max_length=30, required=False)
+    first_year = s.IntegerField(min_value=1900, max_value=2200, required=False)
+    last_year = s.IntegerField(min_value=1900, max_value=2200, required=False)
+    authority_ref = s.RegexField(r"\A[A-Za-z0-9_.:/-]{1,150}\Z", required=False)
 
 
 class Graduation(s.Serializer):
     final_study_year = s.IntegerField(min_value=1, max_value=5)
+    departments = s.ListField(child=s.RegexField(r"\A[A-Za-z0-9_-]{1,32}\Z"), min_length=1, max_length=30, required=False)
+    first_year = s.IntegerField(min_value=1900, max_value=2200, required=False)
+    last_year = s.IntegerField(min_value=1900, max_value=2200, required=False)
+    min_cumulative = s.IntegerField(min_value=0, max_value=100, required=False)
+    max_carried = s.IntegerField(min_value=0, max_value=20, required=False)
+    authority_ref = s.RegexField(r"\A[A-Za-z0-9_.:/-]{1,150}\Z", required=False)
 
 
 class PolicyRules(s.Serializer):
     pass_mark = s.IntegerField(min_value=1, max_value=100)
     eligible_session_orders = s.ListField(child=s.IntegerField(min_value=1, max_value=100), min_length=1, max_length=10)
     include_missing_attempts = s.BooleanField()
+    absent_handling = s.ChoiceField(choices=["exclude", "fail", "pending"], required=False)
     promotion_limit = s.IntegerField(min_value=0, max_value=20)
+    promotion_overrides = PromotionRuleOverride(many=True, max_length=20, required=False)
     assistance = Assistance(many=True, max_length=20)
     supplementary = Supplementary(required=False)
     graduation = Graduation(required=False)
@@ -602,7 +1173,26 @@ class Policy(s.Serializer):
     first_year = s.IntegerField(min_value=1900, max_value=2200)
     last_year = s.IntegerField(min_value=1900, max_value=2200)
     authority_ref = s.CharField(max_length=150)
+    citation = s.CharField(max_length=150, required=False, allow_null=True)
+    effective_from = s.DateField(required=False, allow_null=True)
+    effective_to = s.DateField(required=False, allow_null=True)
+    departments = s.ListField(child=s.RegexField(r"\A[A-Za-z0-9_-]{1,32}\Z"), min_length=1, max_length=30,
+                              required=False, allow_null=True)
+    study_years = s.ListField(child=s.IntegerField(min_value=1, max_value=5), min_length=1, max_length=5,
+                              required=False, allow_null=True)
+    precedence = s.IntegerField(min_value=1, max_value=1000, required=False, default=100)
+    retroactive = s.BooleanField(required=False, default=False)
+    retroactivity_authority_ref = s.RegexField(r"\A[A-Za-z0-9_.:/-]{1,150}\Z", required=False, allow_null=True)
+    supersedes_policy_id = s.UUIDField(required=False, allow_null=True)
+    supersedes_version = s.CharField(max_length=60, required=False, allow_null=True)
     rules = PolicyRules()
+
+
+_POLICY_TOP_KEYS = {
+    "version", "first_year", "last_year", "authority_ref", "citation", "effective_from", "effective_to",
+    "departments", "study_years", "precedence", "retroactive", "retroactivity_authority_ref",
+    "supersedes_policy_id", "supersedes_version", "rules",
+}
 
 
 def validated(serializer, payload):
@@ -617,76 +1207,486 @@ def stage_policy(payload, *, actor=None):
         from .admin_access import allows
 
         require(allows(actor, "policy"), 403)
+    require(isinstance(payload, dict) and set(payload) <= _POLICY_TOP_KEYS, 422, "INVALID_INPUT")
     data = validated(Policy, payload)
     rules = data["rules"]
-    require(set(payload["rules"]) == set(rules) and data["first_year"] <= data["last_year"], 422)
+    require(isinstance(payload.get("rules"), dict) and set(payload["rules"]) == set(rules)
+            and data["first_year"] <= data["last_year"], 422)
+    effective_from = data.get("effective_from")
+    effective_to = data.get("effective_to")
+    require((effective_from is None) == (effective_to is None), 422)
+    if effective_from is not None:
+        require(date(data["first_year"], 1, 1) <= effective_from <= effective_to <= date(data["last_year"] + 1, 12, 31), 422)
+    if data.get("departments"):
+        require(len(set(data["departments"])) == len(data["departments"]), 422)
+    if data.get("study_years"):
+        require(len(set(data["study_years"])) == len(data["study_years"]), 422)
+    if data.get("retroactive"):
+        require(data.get("retroactivity_authority_ref") and EVIDENCE.fullmatch(data["retroactivity_authority_ref"]),
+                422, "RETROACTIVE_AUTHORITY_REQUIRED")
+    supersedes_id = data.pop("supersedes_policy_id", None)
+    supersedes_ver = data.pop("supersedes_version", None)
+    if supersedes_ver:
+        target = one("SELECT id,activated_at,superseded_at FROM faheem_mvp.academic_policies WHERE version=%s",
+                     (supersedes_ver,))
+        require(target and target["activated_at"] is not None and target["superseded_at"] is None,
+                409, "POLICY_SUPERSESSION_INVALID")
+        require(supersedes_id is None or str(supersedes_id) == str(target["id"]), 422, "POLICY_SUPERSESSION_INVALID")
+        supersedes_id = target["id"]
+    elif supersedes_id is not None:
+        target = one("SELECT id,activated_at,superseded_at FROM faheem_mvp.academic_policies WHERE id=%s",
+                     (str(supersedes_id),))
+        require(target and target["activated_at"] is not None and target["superseded_at"] is None,
+                409, "POLICY_SUPERSESSION_INVALID")
+    if supersedes_id is not None:
+        data["supersedes_policy_id"] = str(supersedes_id)
+
     orders = rules["eligible_session_orders"]
     assistance = rules["assistance"]
-    require(len(set(orders)) == len(orders) and len({rule["candidate_mark"] for rule in assistance}) == len(assistance)
+    require(len(set(orders)) == len(orders)
             and all(rule["courses"] <= rule["outstanding"] and rule["candidate_mark"] < rules["pass_mark"]
                     for rule in assistance), 422)
+    seen_assistance = set()
     for raw, rule in zip(payload["rules"]["assistance"], assistance):
         require(set(raw) == set(rule) and ("first_year" in rule) == ("last_year" in rule), 422)
-        if {"study_years", "departments", "first_year"} & rule.keys():
+        if rule.get("scope") == "exceptional" or {"study_years", "departments", "first_year"} & rule.keys():
             require(rule.get("authority_ref"), 422, "ASSISTANCE_AUTHORITY_REQUIRED")
         if "first_year" in rule:
             require(data["first_year"] <= rule["first_year"] <= rule["last_year"] <= data["last_year"], 422)
+        signature = (
+            rule["outstanding"], rule["candidate_mark"], rule["courses"],
+            rule.get("first_year"), rule.get("last_year"),
+            tuple(sorted(rule.get("study_years") or ())),
+            tuple(sorted(rule.get("departments") or ())),
+            rule.get("precedence", 100),
+        )
+        require(signature not in seen_assistance, 422, "ASSISTANCE_RULE_CONFLICT")
+        seen_assistance.add(signature)
+    if override_rules := rules.get("promotion_overrides"):
+        seen_overrides = set()
+        for raw, item in zip(payload["rules"]["promotion_overrides"], override_rules):
+            require(set(raw) == set(item) and data["first_year"] <= item["academic_year"] <= data["last_year"], 422)
+            ov_sig = (item["academic_year"], tuple(sorted(item.get("study_years") or ())),
+                      tuple(sorted(item.get("departments") or ())))
+            require(ov_sig not in seen_overrides, 422, "PROMOTION_OVERRIDE_CONFLICT")
+            seen_overrides.add(ov_sig)
     if supplementary := rules.get("supplementary"):
         require(set(payload["rules"]["supplementary"]) == set(supplementary)
+                and ("first_year" in supplementary) == ("last_year" in supplementary)
                 and supplementary["min_outstanding"] <= supplementary["max_outstanding"]
                 and len(set(supplementary["study_years"])) == len(supplementary["study_years"]), 422)
+        if "first_year" in supplementary:
+            require(data["first_year"] <= supplementary["first_year"] <= supplementary["last_year"] <= data["last_year"], 422)
     if graduation := rules.get("graduation"):
-        require(set(payload["rules"]["graduation"]) == set(graduation), 422)
+        require(set(payload["rules"]["graduation"]) == set(graduation)
+                and ("first_year" in graduation) == ("last_year" in graduation), 422)
+        if "first_year" in graduation:
+            require(data["first_year"] <= graduation["first_year"] <= graduation["last_year"] <= data["last_year"], 422)
     require(EVIDENCE.fullmatch(data["authority_ref"]), 422)
-    policy = insert("academic_policies", {"id": uuid4(), **data, "rules": json_value(rules)}, returning="id", ignore=True)
+
+    record = {"id": str(uuid4()), **{k: v for k, v in data.items() if k != "rules"}, "rules": json_value(rules)}
+    policy = insert("academic_policies", record, returning="id", ignore=True)
     if policy:
         audit("policy_draft_staged", actor, policy, data["authority_ref"])
         return policy
     existing = one("SELECT * FROM faheem_mvp.academic_policies WHERE version=%s", (data["version"],))
-    require(existing and all(existing[key] == value for key, value in data.items()), 409, "POLICY_DRAFT_CONFLICT")
+    def _norm(val):
+        return str(val) if isinstance(val, uuid4().__class__) else val
+    require(existing and all(_norm(existing.get(key)) == _norm(value) for key, value in data.items()),
+            409, "POLICY_DRAFT_CONFLICT")
     return existing["id"]
+
+
+def _policies_overlap(a, b):
+    if max(a["first_year"], b["first_year"]) > min(a["last_year"], b["last_year"]):
+        return False
+    if a.get("effective_from") is not None and b.get("effective_from") is not None:
+        if max(a["effective_from"], b["effective_from"]) > min(a["effective_to"], b["effective_to"]):
+            return False
+    if a.get("departments") is not None and b.get("departments") is not None:
+        if not (set(a["departments"]) & set(b["departments"])):
+            return False
+    if a.get("study_years") is not None and b.get("study_years") is not None:
+        if not (set(a["study_years"]) & set(b["study_years"])):
+            return False
+    return True
+
+
+def _affected_policy_records(first_year, last_year, departments=None):
+    return [row["academic_record_id"] for row in query("""
+        SELECT DISTINCT i.academic_record_id
+        FROM faheem_mvp.yearly_exam_identities i
+        JOIN faheem_mvp.academic_years y ON y.id=i.academic_year_id
+        JOIN faheem_mvp.academic_records r ON r.id=i.academic_record_id
+        WHERE y.start_year BETWEEN %s AND %s
+          AND (%s::varchar[] IS NULL OR r.department_code = ANY(%s::varchar[]))
+        ORDER BY i.academic_record_id
+    """, (first_year, last_year, departments, departments))]
+
+
+def _policy_diff(policy, prior):
+    prior_rules = prior["rules"] if prior else {}
+    changed_rules = sorted(key for key in policy["rules"].keys() | prior_rules.keys()
+                           if policy["rules"].get(key) != prior_rules.get(key))
+    rule_diffs = {key: {"before": prior_rules.get(key), "after": policy["rules"].get(key)} for key in changed_rules}
+    meta_fields = ("first_year", "last_year", "effective_from", "effective_to", "departments", "study_years",
+                   "precedence", "citation", "retroactive")
+    metadata_diffs = {field: {"before": prior.get(field) if prior else None, "after": policy.get(field)}
+                      for field in meta_fields if (prior.get(field) if prior else None) != policy.get(field)}
+    return changed_rules, rule_diffs, metadata_diffs
 
 
 def policy_preview(policy_id):
     policy = one("""
-        SELECT id,version,first_year,last_year,authority_ref,rules,activated_at FROM faheem_mvp.academic_policies WHERE id=%s
+        SELECT id,version,first_year,last_year,authority_ref,citation,effective_from,effective_to,
+               departments,study_years,precedence,retroactive,retroactivity_authority_ref,
+               supersedes_policy_id,rules,activated_at,superseded_at,superseded_by,rolled_back_at
+        FROM faheem_mvp.academic_policies WHERE id=%s
     """, (policy_id,))
     require(policy, 404)
-    prior = one("""
-        SELECT version,rules FROM faheem_mvp.academic_policies WHERE activated_at IS NOT NULL AND id<>%s
-        AND first_year<=%s ORDER BY first_year DESC LIMIT 1
-    """, (policy_id, policy["first_year"]))
+    prior = None
+    if policy["supersedes_policy_id"]:
+        prior = one("""
+            SELECT id,version,authority_ref,first_year,last_year,effective_from,effective_to,
+                   departments,study_years,precedence,citation,retroactive,rules
+            FROM faheem_mvp.academic_policies WHERE id=%s
+        """, (policy["supersedes_policy_id"],))
+    if not prior:
+        prior = one("""
+            SELECT id,version,authority_ref,first_year,last_year,effective_from,effective_to,
+                   departments,study_years,precedence,citation,retroactive,rules
+            FROM faheem_mvp.academic_policies
+            WHERE activated_at IS NOT NULL AND superseded_at IS NULL AND id<>%s AND first_year<=%s
+            ORDER BY first_year DESC LIMIT 1
+        """, (policy_id, policy["first_year"]))
+    depts = policy["departments"]
     population = one("""
         SELECT count(DISTINCT i.academic_record_id) AS official_records,count(DISTINCT i.academic_year_id) AS roster_years
-        FROM faheem_mvp.yearly_exam_identities i JOIN faheem_mvp.academic_years y ON y.id=i.academic_year_id
+        FROM faheem_mvp.yearly_exam_identities i
+        JOIN faheem_mvp.academic_years y ON y.id=i.academic_year_id
+        JOIN faheem_mvp.academic_records r ON r.id=i.academic_record_id
         WHERE y.start_year BETWEEN %s AND %s
+          AND (%s::varchar[] IS NULL OR r.department_code = ANY(%s::varchar[]))
+    """, (policy["first_year"], policy["last_year"], depts, depts))
+    evaluated = one("""
+        SELECT count(DISTINCT e.academic_record_id) AS evaluated_records
+        FROM faheem_mvp.annual_academic_evaluations e
+        JOIN faheem_mvp.academic_years y ON y.id=e.academic_year_id
+        JOIN faheem_mvp.academic_records r ON r.id=e.academic_record_id
+        WHERE y.start_year BETWEEN %s AND %s AND e.result->>'state'='evaluated'
+          AND (%s::varchar[] IS NULL OR r.department_code = ANY(%s::varchar[]))
+    """, (policy["first_year"], policy["last_year"], depts, depts))["evaluated_records"]
+    affected_years = query("""
+        SELECT id,start_year,label FROM faheem_mvp.academic_years
+        WHERE start_year BETWEEN %s AND %s ORDER BY start_year
     """, (policy["first_year"], policy["last_year"]))
-    prior_rules = prior["rules"] if prior else {}
-    return {**policy, **population, "comparison_version": prior["version"] if prior else None,
-            "changed_rules": sorted(key for key in policy["rules"].keys() | prior_rules.keys()
-                                    if policy["rules"].get(key) != prior_rules.get(key))}
+    active_others = query("""
+        SELECT id,version,authority_ref,first_year,last_year,effective_from,effective_to,departments,study_years,precedence
+        FROM faheem_mvp.academic_policies
+        WHERE activated_at IS NOT NULL AND superseded_at IS NULL AND id<>%s
+    """, (policy_id,))
+    overlapping = [row["version"] for row in active_others if _policies_overlap(policy, row)]
+    promotion_overrides = query("""
+        SELECT o.id,y.start_year,o.prior_limit,o.override_limit,o.reason,o.evidence_ref,o.signer,o.created_at
+        FROM faheem_mvp.promotion_limit_overrides o
+        JOIN faheem_mvp.academic_years y ON y.id=o.academic_year_id
+        WHERE o.policy_id=%s AND o.revoked_at IS NULL ORDER BY o.id DESC
+    """, (policy_id,))
+    changed_rules, rule_diffs, metadata_diffs = _policy_diff(policy, prior)
+    open_year = config("open_academic_year")
+    requires_retro = bool((open_year and policy["first_year"] < open_year)
+                          or (prior and open_year and prior["first_year"] < open_year))
+    return {
+        **policy,
+        **population,
+        "comparison_version": prior["version"] if prior else None,
+        "prior_authority_ref": prior["authority_ref"] if prior else None,
+        "changed_rules": changed_rules,
+        "rule_diffs": rule_diffs,
+        "metadata_diffs": metadata_diffs,
+        "affected_years": affected_years,
+        "evaluated_records_in_scope": evaluated,
+        "requires_retroactivity_authority": requires_retro,
+        "overlapping_active_policies": overlapping,
+        "promotion_overrides": promotion_overrides,
+    }
 
 
 @transaction.atomic
-def activate_policy(policy_id, actor, authority):
+def activate_policy(policy_id, actor, authority, *, retroactive_authority=None):
+    from .admin_access import allows
+
     require(config("policy_activation"), 503)
+    require(allows(actor, "policy"), 403)
     execute("LOCK TABLE faheem_mvp.academic_policies IN SHARE ROW EXCLUSIVE MODE")
     policy = one("SELECT * FROM faheem_mvp.academic_policies WHERE id=%s FOR UPDATE", (policy_id,))
     require(policy and hmac.compare_digest(policy["authority_ref"].encode(), authority.encode()), 422)
+    require(not policy["superseded_at"] and not policy["rolled_back_at"], 409, "POLICY_ALREADY_SUPERSEDED")
     if policy["activated_at"]:
         return
+
     start = config("open_academic_year")
-    require(start and start <= policy["first_year"] <= start + 1, 422, "POLICY_OUT_OF_WINDOW")
-    require(not one("""
-        SELECT 1 FROM faheem_mvp.academic_policies WHERE activated_at IS NOT NULL
-        AND first_year<=%s AND last_year>=%s
-    """, (policy["last_year"], policy["first_year"])), 409, "POLICY_PERIOD_CONFLICT")
-    execute("UPDATE faheem_mvp.academic_policies SET activated_at=now(),activation_actor=%s WHERE id=%s", (actor, policy_id))
+    require(start and policy["first_year"] <= start + 1, 422, "POLICY_OUT_OF_WINDOW")
+
+    active_others = query("""
+        SELECT * FROM faheem_mvp.academic_policies
+        WHERE activated_at IS NOT NULL AND superseded_at IS NULL AND id<>%s
+        ORDER BY first_year, id FOR UPDATE
+    """, (policy_id,))
+    overlapping = [other for other in active_others if _policies_overlap(policy, other)]
+
+    prior = None
+    if policy["supersedes_policy_id"]:
+        prior = one("SELECT * FROM faheem_mvp.academic_policies WHERE id=%s FOR UPDATE",
+                    (policy["supersedes_policy_id"],))
+        require(prior and prior["activated_at"] is not None and prior["superseded_at"] is None,
+                409, "POLICY_SUPERSESSION_INVALID")
+        require(all(other["id"] == prior["id"] for other in overlapping), 409, "POLICY_PERIOD_CONFLICT")
+    elif overlapping:
+        require(False, 409, "POLICY_PERIOD_CONFLICT")
+
+    historical = policy["first_year"] < start or (prior is not None and prior["first_year"] < start)
+    if historical:
+        require(policy["retroactive"], 422, "POLICY_OUT_OF_WINDOW")
+    if historical or policy["retroactive"]:
+        ref = policy["retroactivity_authority_ref"]
+        require(ref and retroactive_authority and hmac.compare_digest(ref.encode(), retroactive_authority.encode()),
+                422, "RETROACTIVE_AUTHORITY_REQUIRED")
+
+    min_year = min(policy["first_year"], prior["first_year"]) if prior else policy["first_year"]
+    max_year = max(policy["last_year"], prior["last_year"]) if prior else policy["last_year"]
+    depts = None if (policy["departments"] is None or (prior and prior["departments"] is None)) else sorted(
+        set(policy["departments"] or ()) | set((prior and prior["departments"]) or ())
+    )
+    records = _affected_policy_records(min_year, max_year, depts)
+    _, rule_diffs, _ = _policy_diff(policy, prior)
+
+    if prior:
+        execute("""
+            UPDATE faheem_mvp.academic_policies
+            SET superseded_at=now(),superseded_by=%s,supersession_actor=%s,
+                supersession_authority_ref=%s,supersession_reason='SUPERSEDED'
+            WHERE id=%s
+        """, (policy_id, actor, authority, prior["id"]))
+
+    execute("UPDATE faheem_mvp.academic_policies SET activated_at=now(),activation_actor=%s WHERE id=%s",
+            (actor, policy_id))
+
+    insert("academic_policy_events", {
+        "policy_id": policy_id,
+        "related_policy_id": prior["id"] if prior else None,
+        "event_type": "superseded" if prior else "activated",
+        "actor": actor,
+        "authority_ref": authority,
+        "prior_authority_ref": prior["authority_ref"] if prior else None,
+        "retroactivity_authority_ref": retroactive_authority,
+        "reason": "SUPERSEDED" if prior else "ACTIVATED",
+        "affected_records": len(records),
+        "diff": json_value(rule_diffs),
+    })
+    if prior:
+        audit("policy_superseded", actor, f"{prior['id']}:{policy_id}", authority)
     audit("policy_activated", actor, policy_id, authority)
-    records = [row["academic_record_id"] for row in query("""
-        SELECT DISTINCT i.academic_record_id FROM faheem_mvp.yearly_exam_identities i
-        JOIN faheem_mvp.academic_years y ON y.id=i.academic_year_id WHERE y.start_year BETWEEN %s AND %s ORDER BY i.academic_record_id
-    """, (policy["first_year"], policy["last_year"]))]
     invalidate_records(records)
     for index in range(0, len(records), 100):
         emit("AcademicPolicyActivated", f"policy:{policy_id}:{index // 100}", {"record_ids": records[index:index + 100]})
+
+
+@transaction.atomic
+def rollback_policy(policy_id, actor, authority, reason, *, retroactive_authority=None):
+    from .admin_access import allows
+
+    require(config("policy_activation"), 503)
+    require(allows(actor, "policy"), 403)
+    require(EVIDENCE.fullmatch(authority) and re.fullmatch(r"[A-Z0-9_]{3,60}", reason), 422)
+    execute("LOCK TABLE faheem_mvp.academic_policies IN SHARE ROW EXCLUSIVE MODE")
+    policy = one("SELECT * FROM faheem_mvp.academic_policies WHERE id=%s FOR UPDATE", (policy_id,))
+    require(policy and policy["activated_at"] is not None and policy["superseded_at"] is None,
+            409, "POLICY_NOT_ACTIVE")
+
+    start = config("open_academic_year")
+    if policy["first_year"] < start:
+        require(retroactive_authority and EVIDENCE.fullmatch(retroactive_authority),
+                409, "RETROACTIVE_AUTHORITY_REQUIRED")
+
+    restored = None
+    if policy["supersedes_policy_id"]:
+        prior = one("SELECT * FROM faheem_mvp.academic_policies WHERE id=%s FOR UPDATE",
+                    (policy["supersedes_policy_id"],))
+        if prior and prior["superseded_by"] == policy["id"] and prior["rolled_back_at"] is None:
+            restored = prior
+
+    execute("""
+        UPDATE faheem_mvp.academic_policies
+        SET superseded_at=now(),rolled_back_at=now(),supersession_actor=%s,
+            supersession_authority_ref=%s,supersession_reason=%s
+        WHERE id=%s
+    """, (actor, authority, reason, policy_id))
+
+    if restored:
+        execute("""
+            UPDATE faheem_mvp.academic_policies
+            SET superseded_at=NULL,superseded_by=NULL
+            WHERE id=%s
+        """, (restored["id"],))
+
+    min_year = min(policy["first_year"], restored["first_year"]) if restored else policy["first_year"]
+    max_year = max(policy["last_year"], restored["last_year"]) if restored else policy["last_year"]
+    depts = None if (policy["departments"] is None or (restored and restored["departments"] is None)) else sorted(
+        set(policy["departments"] or ()) | set((restored and restored["departments"]) or ())
+    )
+    records = _affected_policy_records(min_year, max_year, depts)
+    event_id = insert("academic_policy_events", {
+        "policy_id": policy_id,
+        "related_policy_id": restored["id"] if restored else None,
+        "event_type": "rolled_back",
+        "actor": actor,
+        "authority_ref": authority,
+        "prior_authority_ref": policy["authority_ref"],
+        "retroactivity_authority_ref": retroactive_authority,
+        "reason": reason,
+        "affected_records": len(records),
+        "diff": json_value({}),
+    }, returning="id")
+    audit("policy_rolled_back", actor, policy_id, authority)
+    invalidate_records(records)
+    for index in range(0, len(records), 100):
+        emit("AcademicPolicyRolledBack", f"policy-rollback:{policy_id}:{event_id}:{index // 100}",
+             {"record_ids": records[index:index + 100]})
+    return restored["id"] if restored else None
+
+
+@transaction.atomic
+def set_promotion_override(actor, year, limit, reason, evidence, *,
+                           study_years=None, departments=None, retroactive_authority=None):
+    from .admin_access import allows
+
+    require(allows(actor, "policy"), 403)
+    require(config("policy_activation"), 503)
+    require(isinstance(limit, int) and not isinstance(limit, bool) and 0 <= limit <= 20, 422)
+    require(EVIDENCE.fullmatch(evidence) and re.fullmatch(r"[A-Z0-9_]{3,60}", reason), 422)
+    if study_years is not None:
+        require(study_years and len(set(study_years)) == len(study_years)
+                and all(1 <= val <= 5 for val in study_years), 422)
+    if departments is not None:
+        require(departments and len(set(departments)) == len(departments)
+                and all(re.fullmatch(r"[A-Za-z0-9_-]{1,32}", code) for code in departments), 422)
+
+    if 1900 <= year <= 2200:
+        year_row = one("SELECT id,start_year,label FROM faheem_mvp.academic_years WHERE start_year=%s FOR UPDATE", (year,))
+    else:
+        year_row = one("SELECT id,start_year,label FROM faheem_mvp.academic_years WHERE id=%s FOR UPDATE", (year,))
+    require(year_row, 404, "ACADEMIC_YEAR_NOT_FOUND")
+
+    start_year = year_row["start_year"]
+    open_year = config("open_academic_year")
+    is_retroactive = bool(open_year and start_year < open_year)
+    if is_retroactive:
+        require(retroactive_authority and EVIDENCE.fullmatch(retroactive_authority),
+                409, "RETROACTIVE_AUTHORITY_REQUIRED")
+
+    execute("LOCK TABLE faheem_mvp.academic_policies IN SHARE MODE")
+    policies = query("""
+        SELECT id,version,rules,departments,study_years,precedence
+        FROM faheem_mvp.academic_policies
+        WHERE activated_at IS NOT NULL AND superseded_at IS NULL AND %s BETWEEN first_year AND last_year
+        ORDER BY precedence DESC, id
+    """, (start_year,))
+    matching_policies = [
+        p for p in policies
+        if (departments is None or p["departments"] is None or set(departments) <= set(p["departments"]))
+        and (study_years is None or p["study_years"] is None or set(study_years) <= set(p["study_years"]))
+    ]
+    require(matching_policies, 409, "POLICY_UNAVAILABLE")
+    top_prec = matching_policies[0]["precedence"]
+    top_policies = [p for p in matching_policies if p["precedence"] == top_prec]
+    require(len(top_policies) == 1, 409, "POLICY_PERIOD_CONFLICT")
+    policy = top_policies[0]
+
+    existing = query("""
+        SELECT id,override_limit,study_years,departments FROM faheem_mvp.promotion_limit_overrides
+        WHERE academic_year_id=%s AND revoked_at IS NULL ORDER BY id DESC FOR UPDATE
+    """, (year_row["id"],))
+    norm_sy = sorted(study_years) if study_years else None
+    norm_depts = sorted(departments) if departments else None
+    exact = [row for row in existing if row["study_years"] == norm_sy and row["departments"] == norm_depts]
+    if exact and exact[0]["override_limit"] == limit:
+        return exact[0]["id"]
+    prior_limit = exact[0]["override_limit"] if exact else policy["rules"]["promotion_limit"]
+    require(prior_limit != limit, 422, "PROMOTION_OVERRIDE_NO_CHANGE")
+
+    for row in exact:
+        execute("""
+            UPDATE faheem_mvp.promotion_limit_overrides
+            SET revoked_at=now(),revoked_by=%s,revoked_evidence_ref=%s,revoked_reason='SUPERSEDED_BY_OVERRIDE'
+            WHERE id=%s
+        """, (actor, evidence, row["id"]))
+
+    entry = insert("promotion_limit_overrides", {
+        "academic_year_id": year_row["id"],
+        "policy_id": policy["id"],
+        "prior_limit": prior_limit,
+        "override_limit": limit,
+        "study_years": norm_sy,
+        "departments": norm_depts,
+        "signer": actor,
+        "reason": reason,
+        "evidence_ref": evidence,
+        "retroactive": is_retroactive,
+        "retroactivity_authority_ref": retroactive_authority if is_retroactive else None,
+    }, returning="id")
+
+    affected = [row["academic_record_id"] for row in query("""
+        SELECT DISTINCT target.academic_record_id FROM (
+            SELECT academic_record_id FROM faheem_mvp.yearly_exam_identities WHERE academic_year_id=%s
+            UNION
+            SELECT academic_record_id FROM faheem_mvp.year_end_inputs WHERE academic_year_id=%s
+            UNION
+            SELECT g.academic_record_id FROM faheem_mvp.current_grades g
+            JOIN faheem_mvp.publication_scopes s ON s.id=g.scope_id WHERE s.academic_year_id=%s
+        ) AS target
+        JOIN faheem_mvp.academic_records r ON r.id=target.academic_record_id
+        WHERE r.provenance='faculty' AND r.replaced_by IS NULL
+          AND (%s::varchar[] IS NULL OR r.department_code = ANY(%s::varchar[]))
+        ORDER BY target.academic_record_id
+    """, (year_row["id"], year_row["id"], year_row["id"], norm_depts, norm_depts))]
+    invalidate_records(affected)
+    for index in range(0, len(affected), 100):
+        emit("PromotionLimitOverrideChanged", f"promotion-override:{entry}:{index // 100}",
+             {"record_ids": affected[index:index + 100]})
+    audit("promotion_limit_override_changed", actor, f"{year_row['id']}:{entry}", evidence)
+    return entry
+
+
+@transaction.atomic
+def revoke_promotion_override(actor, override_id, reason, evidence, *, retroactive_authority=None):
+    from .admin_access import allows
+
+    require(allows(actor, "policy"), 403)
+    require(config("policy_activation"), 503)
+    require(EVIDENCE.fullmatch(evidence) and re.fullmatch(r"[A-Z0-9_]{3,60}", reason), 422)
+    row = one("""
+        SELECT o.*, y.start_year FROM faheem_mvp.promotion_limit_overrides o
+        JOIN faheem_mvp.academic_years y ON y.id=o.academic_year_id
+        WHERE o.id=%s FOR UPDATE OF o
+    """, (override_id,))
+    require(row and row["revoked_at"] is None, 404, "PROMOTION_OVERRIDE_NOT_FOUND")
+    open_year = config("open_academic_year")
+    if open_year and row["start_year"] < open_year:
+        require(retroactive_authority and EVIDENCE.fullmatch(retroactive_authority),
+                409, "RETROACTIVE_AUTHORITY_REQUIRED")
+    execute("""
+        UPDATE faheem_mvp.promotion_limit_overrides
+        SET revoked_at=now(),revoked_by=%s,revoked_evidence_ref=%s,revoked_reason=%s
+        WHERE id=%s
+    """, (actor, evidence, reason, override_id))
+    affected = [rec["academic_record_id"] for rec in query("""
+        SELECT DISTINCT academic_record_id FROM faheem_mvp.yearly_exam_identities WHERE academic_year_id=%s
+        UNION SELECT academic_record_id FROM faheem_mvp.year_end_inputs WHERE academic_year_id=%s
+        ORDER BY academic_record_id
+    """, (row["academic_year_id"], row["academic_year_id"]))]
+    invalidate_records(affected)
+    for index in range(0, len(affected), 100):
+        emit("PromotionLimitOverrideChanged", f"promotion-override-revoked:{override_id}:{index // 100}",
+             {"record_ids": affected[index:index + 100]})
+    audit("promotion_limit_override_revoked", actor, override_id, evidence)

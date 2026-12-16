@@ -1,4 +1,5 @@
 {% extends "mvp/layout.html" %}
+{% load mvp_format %}
 
 {% block title %}السجل الدراسي · فهيم{% endblock %}
 
@@ -33,6 +34,29 @@
                     <a href="{% url 'student_report' %}">عرض كشف العلامات</a>
                 {% endif %}
             </div>
+            {% if academic and academic.record %}
+                <form method="get" action="{% url 'student_home' %}#marks-title" class="ranking-filters" aria-label="تصفية النتائج">
+                    <div>
+                        <label for="filter-course">المقرر</label>
+                        <select name="course_id" id="filter-course">
+                            <option value="">كل المقررات</option>
+                            {% for item in result_courses %}
+                                <option value="{{ item.id }}" {% if result_filters.course_id == item.id %}selected{% endif %}>{{ item.name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label for="filter-year">العام الأكاديمي</label>
+                        <select name="academic_year_id" id="filter-year">
+                            <option value="">كل الأعوام</option>
+                            {% for item in result_years %}
+                                <option value="{{ item.id }}" {% if result_filters.academic_year_id == item.id %}selected{% endif %}>{{ item.label }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <button type="submit">تصفية</button>
+                </form>
+            {% endif %}
             {% if not academic %}
                 <p role="status">عرض النتائج غير متاح حالياً.</p>
             {% elif not academic.record %}
@@ -44,7 +68,7 @@
                         <ul aria-label="علامات {{ year }}">
                             {% for row in rows %}
                                 <li>
-                                    <div><strong>{{ row.course }}</strong><small>{{ row.session }} {% if row.phase == 'updating' %} · قيد التحديث {% endif %}</small></div>
+                                    <div><strong>{{ row.course }}</strong><small>السنة {{ row.study_year }} · {{ row.session }} {% if row.phase == 'updating' %} · قيد التحديث {% endif %}</small></div>
                                     <a class="mark" href="{% url 'student_scope_report' row.scope_id %}">
                                         <bdi>{{ row.final_mark|default_if_none:"قيد التحقق" }}</bdi>
                                         <span class="visually-hidden">إشعار نتيجة {{ row.course }} · {{ year }} · {{ row.session }}</span>
@@ -72,16 +96,33 @@
                         {% endif %}
                     </nav>
                 {% endif %}
-                {% if academic.evaluation.result.cumulative %}
-                    <p>المعدل التراكمي <strong><bdi>{{ academic.evaluation.result.cumulative }}</bdi></strong></p>
+                {% if academic.evaluation.result.cumulative != None %}
+                    <p>المعدل التراكمي <strong><bdi>{{ academic.evaluation.result.cumulative|percentage }}</bdi></strong></p>
+                {% elif academic.evaluation.result.state == 'evaluated' %}
+                    <p>المعدل التراكمي <strong>غير متاح</strong></p>
+                {% elif academic.evaluation.result.state == 'blocked' %}
+                    <p role="status">يتطلب التقييم مراجعة القواعد والاعتماد.</p>
                 {% elif academic.evaluation.state == 'pending' %}
                     <p role="status">التقييم الدراسي قيد التحديث.</p>
-                    {% if academic.evaluation.previous_result.cumulative %}
-                        <p>المعدل التراكمي السابق <strong><bdi>{{ academic.evaluation.previous_result.cumulative }}</bdi></strong>
+                    {% if academic.evaluation.previous_result.cumulative != None %}
+                        <p>المعدل التراكمي السابق <strong><bdi>{{ academic.evaluation.previous_result.cumulative|percentage }}</bdi></strong>
                             <time datetime="{{ academic.evaluation.computed_at|date:'c' }}">{{ academic.evaluation.computed_at|date:'Y-m-d' }}</time></p>
                     {% endif %}
                 {% endif %}
                 {% include 'mvp/progress.html' with progress=academic.progress %}
+                {% if academic.study_year_extrema %}
+                    <section aria-labelledby="extrema-title">
+                        <h2 id="extrema-title">أعلى وأدنى علامة حسب السنة الدراسية</h2>
+                        <ul>
+                            {% for row in academic.study_year_extrema %}
+                                <li>
+                                    <strong>السنة {{ row.study_year }}</strong>
+                                    <small>الأعلى <bdi>{{ row.highest.mark }}</bdi> ({{ row.highest.courses|join:"، " }}) · الأدنى <bdi>{{ row.lowest.mark }}</bdi> ({{ row.lowest.courses|join:"، " }})</small>
+                                </li>
+                            {% endfor %}
+                        </ul>
+                    </section>
+                {% endif %}
                 {% include 'mvp/academic_periods.html' with periods=academic.academic_periods %}
             {% endif %}
         </section>

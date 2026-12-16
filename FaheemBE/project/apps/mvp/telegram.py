@@ -1,6 +1,8 @@
 import json
 import re
+import secrets
 from dataclasses import dataclass
+from datetime import timedelta
 from urllib.parse import urlencode, urlsplit
 from uuid import UUID
 
@@ -8,11 +10,11 @@ import httpx
 from cryptography.fernet import InvalidToken
 from django.conf import settings
 from django.db import transaction
-from django.utils.timezone import localtime
+from django.utils.timezone import localtime, now
 
 from . import academic, admin_access, content, identity, identity_repair, operations, reference, reports
 from .http import rate_limit
-from .support import Rejected, config, encoded, execute, insert, one, query, recovery_held, require, seal, unseal
+from .support import Rejected, config, digest, encoded, execute, insert, one, query, recovery_held, require, seal, unseal
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,14 @@ class Telegram:
         result = (self.call("sendMessage", {"chat_id": chat, "text": text}) or {}).get("ok")
         return "sent" if result is True else ("failed" if result is False else "unknown")
 
+    def answer_callback(self, callback_id, text=None, *, show_alert=False):
+        params = {"callback_query_id": callback_id}
+        if text:
+            params["text"] = text[:200]
+            params["show_alert"] = bool(show_alert)
+        result = (self.call("answerCallbackQuery", params) or {}).get("ok")
+        return result is True
+
     def document(self, chat, body, *, filename="faheem-results.pdf", media_type="application/pdf"):
         try:
             result = httpx.post(f"https://api.telegram.org/bot{self.token}/sendDocument",
@@ -74,25 +84,84 @@ class Telegram:
         return bytes(data) if data.startswith(b"%PDF-") else None
 
 
+CALLBACK_TOKEN = re.compile(r"[a-f0-9]{32}")
+
+
+def _private_sender(sender, chat):
+    if not isinstance(sender, dict) or not isinstance(chat, dict):
+        return None
+    actor = sender.get("id")
+    if type(actor) is not int or not 0 < actor < 2**63 or sender.get("is_bot", True):
+        return None
+    if chat.get("type") != "private" or chat.get("id") != actor:
+        return None
+    return actor
+
+
+def callback_token(actor, command_text, *, ttl_seconds=600, one_time=True):
+    """Issue a short-lived, actor-bound Telegram callback token fitting within 64 bytes."""
+    require(type(actor) is int and 0 < actor < 2**63, 422)
+    require(isinstance(command_text, str) and 1 <= len(command_text.encode()) <= 4096, 422)
+    ttl = max(30, min(86_400, int(ttl_seconds)))
+    token = secrets.token_hex(16)
+    insert("telegram_callbacks", {
+        "digest": digest(token),
+        "telegram_id": actor,
+        "encrypted_command": seal(command_text.encode()),
+        "one_time": bool(one_time),
+        "expires_at": now() + timedelta(seconds=ttl),
+    })
+    return token
+
+
+def _consume_callback(actor, token):
+    require(isinstance(token, str) and CALLBACK_TOKEN.fullmatch(token), 403, "CALLBACK_INVALID")
+    hashed = digest(token)
+    row = one("""
+        SELECT encrypted_command, one_time FROM faheem_mvp.telegram_callbacks
+        WHERE digest=%s AND telegram_id=%s AND expires_at>now() AND (NOT one_time OR consumed_at IS NULL)
+        FOR UPDATE
+    """, (hashed, actor))
+    require(row and row["encrypted_command"], 403, "CALLBACK_INVALID")
+    try:
+        resolved = unseal(row["encrypted_command"]).decode()
+    except (InvalidToken, ValueError):
+        require(False, 403, "CALLBACK_INVALID")
+    if row["one_time"]:
+        execute("""
+            UPDATE faheem_mvp.telegram_callbacks SET consumed_at=now(), encrypted_command=''
+            WHERE digest=%s
+        """, (hashed,))
+    return resolved
+
+
 def accept_update(update):
     require(isinstance(update, dict) and type(update.get("update_id")) is int and 0 <= update["update_id"] < 2**63, 422)
     message = update.get("message")
-    if not isinstance(message, dict):
+    if isinstance(message, dict):
+        actor = _private_sender(message.get("from"), message.get("chat"))
+        if actor is None:
+            return
+        text, document, file_id = message.get("text", ""), message.get("document"), None
+        if (isinstance(document, dict) and document.get("mime_type") == "application/pdf"
+                and type(document.get("file_size")) is int and 0 < document["file_size"] <= config("pdf_limit")
+                and isinstance(document.get("file_id"), str) and len(document["file_id"]) <= 250
+                and isinstance(message.get("caption"), str)):
+            text, file_id = message["caption"], document["file_id"]
+        if isinstance(text, str) and len(text.encode()) <= 4096:
+            insert("telegram_updates", {"update_id": update["update_id"], "payload": seal(encoded([actor, text, file_id]).encode())},
+                   ignore=True)
         return
-    sender, chat = message.get("from"), message.get("chat")
-    if not isinstance(sender, dict) or not isinstance(chat, dict):
+    callback = update.get("callback_query")
+    if not isinstance(callback, dict):
         return
-    actor = sender.get("id")
-    if type(actor) is not int or not 0 < actor < 2**63 or sender.get("is_bot", True) or chat.get("type") != "private" or chat.get("id") != actor:
-        return
-    text, document, file_id = message.get("text", ""), message.get("document"), None
-    if (isinstance(document, dict) and document.get("mime_type") == "application/pdf"
-            and type(document.get("file_size")) is int and 0 < document["file_size"] <= config("pdf_limit")
-            and isinstance(document.get("file_id"), str) and len(document["file_id"]) <= 250
-            and isinstance(message.get("caption"), str)):
-        text, file_id = message["caption"], document["file_id"]
-    if isinstance(text, str) and len(text.encode()) <= 4096:
-        insert("telegram_updates", {"update_id": update["update_id"], "payload": seal(encoded([actor, text, file_id]).encode())},
+    callback_message = callback.get("message")
+    actor = _private_sender(callback.get("from"), callback_message.get("chat") if isinstance(callback_message, dict) else None)
+    cb_id, data = callback.get("id"), callback.get("data")
+    if (actor is not None and isinstance(cb_id, str) and 1 <= len(cb_id) <= 128
+            and isinstance(data, str) and 1 <= len(data.encode()) <= 64):
+        insert("telegram_updates", {"update_id": update["update_id"],
+                                    "payload": seal(encoded([actor, data, None, cb_id]).encode())},
                ignore=True)
 
 
@@ -103,9 +172,13 @@ def handle_one(telegram):
         """)
         if not update:
             return False
-        reply = None
+        reply, callback_id, callback_alert = None, None, None
         try:
-            actor, text, document = json.loads(unseal(update["payload"]))
+            envelope = json.loads(unseal(update["payload"]))
+            if not isinstance(envelope, list) or len(envelope) not in (3, 4):
+                raise ValueError
+            actor, text, document = envelope[:3]
+            callback_id = envelope[3] if len(envelope) == 4 else None
         except (InvalidToken, ValueError):
             # A malformed or obsolete envelope must never block subsequent updates.
             pass
@@ -113,10 +186,19 @@ def handle_one(telegram):
             try:
                 rate_limit(f"telegram-command:{actor}", 30)
                 with transaction.atomic():
-                    reply = command(actor, text.strip(), document)
+                    if callback_id is not None:
+                        resolved_text = _consume_callback(actor, text)
+                        reply = command(actor, resolved_text.strip())
+                    else:
+                        reply = command(actor, text.strip(), document)
             except Rejected:
-                reply = "تعذّر تنفيذ هذا الطلب. تحقّق من الصلاحية أو البيانات."
+                if callback_id is not None:
+                    callback_alert = "تعذّر تنفيذ هذا الإجراء أو انتهت صلاحيته."
+                else:
+                    reply = "تعذّر تنفيذ هذا الطلب. تحقّق من الصلاحية أو البيانات."
         execute("UPDATE faheem_mvp.telegram_updates SET completed_at=now(),payload='' WHERE update_id=%s", (update["update_id"],))
+    if callback_id is not None:
+        telegram.answer_callback(callback_id, callback_alert, show_alert=bool(callback_alert))
     if isinstance(reply, ContributionPreview):
         try:
             sent = content.preview_contribution(actor, reply.entry, telegram)
@@ -152,9 +234,11 @@ def _split(value, count):
     return parts + [""] * (count - len(parts))
 
 
-def _id(value):
-    require(re.fullmatch(r"[0-9]{1,19}", value) and 0 < int(value) < 2**63, 422)
-    return int(value)
+def _id(value, *, allow_zero=False):
+    require(re.fullmatch(r"[0-9]{1,19}", value), 422)
+    number = int(value)
+    require((0 <= number if allow_zero else 0 < number) and number < 2**63, 422)
+    return number
 
 
 def _uuid(value):
@@ -238,8 +322,12 @@ def _student_resources(name, argument, origin):
     lines = []
     for item in catalogue["items"]:
         url = item["url"] or f"{origin}/library/{item['material_id']}?preview=1"
-        metadata = [item["course"], item["academic_year"], item["attribution"], item["software_platform"],
-                    item["software_version"], item["software_requirements"], item["description"]]
+        section = content.ZANQA_SECTIONS.get(item.get("zanqa_section"))
+        day = f"اليوم {item['revision_day']}" if item.get("revision_day") else None
+        steps = ("خطوات الإعداد: " + "؛ ".join(f"{i}. {s}" for i, s in enumerate(item.get("setup_steps") or (), 1))) if item.get("setup_steps") else None
+        att_url = f"مرفق · {origin}/library/{item['attachment_material_id']}?preview=1" if item.get("attachment_material_id") else None
+        metadata = [section, day, item["course"], item["academic_year"], item["attribution"], item["software_platform"],
+                    item["software_version"], item["software_requirements"], steps, att_url, item["description"]]
         line = " · ".join(filter(None, [item["title"], *metadata, url]))
         if len(line.encode("utf-16-le")) // 2 > 900:
             params = urlencode({"course_id": item["course_id"], "q": item["title"][:40]})
@@ -255,8 +343,8 @@ def _search_command(account, name, argument):
     data = {}
     for item in filters.split():
         key, separator, value = item.partition("=")
-        require(separator and key in {"year", "exam", "course"} and key not in data, 422)
-        data[key] = value if key == "exam" else _id(value)
+        require(separator and key in {"year", "exam", "course", "university_id"} and key not in data, 422)
+        data[key] = value if key in {"exam", "university_id"} else _id(value)
     result = academic.record_search(account, name=term.strip(), directory=name == "/directory", page=page, **data)
     lines = [" · ".join(filter(None, (item["official_name"], item.get("department")))) for item in result["items"]]
     if result["has_more"]:
@@ -265,20 +353,32 @@ def _search_command(account, name, argument):
 
 
 def _evaluation_lines(result):
+    for row in result.get("study_year_extrema", ()):
+        yield (f"السنة الدراسية {row['study_year']} · الأعلى {row['highest']['mark']} ({'، '.join(row['highest']['courses'])})"
+               f" · الأدنى {row['lowest']['mark']} ({'، '.join(row['lowest']['courses'])})")
     for period in reversed(result["academic_periods"]):
         value = period["result"]
-        status = {"pass": "ناجح", "promoted": "منقول", "fail": "راسب"}.get(value.get("promotion"), "قيد التقييم")
+        if value.get("state") == "blocked":
+            status = "يتطلب مراجعة القواعد والاعتماد"
+        elif value.get("academic_outcome") == "passed_with_assistance":
+            status = "ناجح بالمساعدة"
+        else:
+            status = {"pass": "ناجح", "promoted": "منقول", "fail": "راسب"}.get(value.get("promotion"), "قيد التقييم")
         header = f"{period['label']} · {status}"
-        if period["updating"]:
-            header += f" · قيد التحديث · آخر تقييم {period['computed_at']:%Y-%m-%d}"
+        if period["updating"] and period.get("computed_at") is not None:
+            header += f" · قيد التحديث · آخر تقييم {localtime(period['computed_at']):%Y-%m-%d}"
         if period["policy_version"]:
             header += f" · القواعد {period['policy_version']}"
         yield header
+        if override := value.get("promotion_override"):
+            yield f"تعديل حد الحمل المسموح · {override['prior_limit']} -> {override['override_limit']}"
         if value.get("cumulative") is not None:
-            yield f"التراكمي · {value['cumulative']}%"
+            yield f"التراكمي · {academic.format_percentage(value['cumulative'])}"
+        elif value.get("state") == "evaluated":
+            yield "التراكمي · غير متاح"
         for year, average in value.get("annual", {}).items():
             if average is not None:
-                yield f"معدل مقررات السنة {year} · {average}%"
+                yield f"معدل مقررات السنة {year} · {academic.format_percentage(average)}"
         for label, key in (("محمول", "carried"), ("لم يُجتز", "outstanding"), ("بلا محاولة", "unattempted")):
             for course in period[key]:
                 yield f"{period['label']} · {label} · {course}"
@@ -291,18 +391,24 @@ def _evaluation_lines(result):
 
 def _library_command(argument, origin):
     args, page = _page_argument(argument)
-    first, _, rest = args.partition(" ")
+    body, has_pipe, search_tail = args.partition("|")
+    first, _, rest = body.strip().partition(" ")
     browse = first == "browse"
-    scope = rest if browse else args
+    scope = rest if browse else body.strip()
     filters = {}
+    search_term = search_tail.strip()
+    require(len(search_term) <= 100, 422)
     if scope.isdecimal():
         filters["course"] = _id(scope)
     else:
         for part in scope.split():
             key, sep, value = part.partition("=")
-            require(sep and key in {"course", "study_year", "academic_year", "archive", "semester", "department", "category"}
+            require(sep and key in {"course", "study_year", "academic_year", "archive", "semester", "department", "category", "q"}
                     and key not in filters, 422)
-            if key == "archive":
+            if key == "q":
+                require(not has_pipe and 1 <= len(value) <= 100, 422)
+                search_term = value
+            elif key == "archive":
                 require(value in {"0", "1"}, 422)
                 filters[key] = value == "1"
             elif key == "department":
@@ -316,7 +422,9 @@ def _library_command(argument, origin):
     empty = "لا توجد مواد مطابقة."
     command_text = f"/library {args}".rstrip()
     if browse:
+        require(not search_term, 422)
         navigation = content.library_navigation(**{"archive": False, **filters})
+        counts = navigation["branch_counts"]
 
         def branch(prefix, **values):
             params = {**filters, **values}
@@ -325,18 +433,25 @@ def _library_command(argument, origin):
 
         if filters.get("course"):
             lines = [f"كل مواد المقرر · {branch('/library', academic_year=None)}"]
-            lines.extend(f"{year['label']} · {branch('/library', academic_year=year['id'])}"
+            lines.extend(f"{year['label']} ({counts['academic_years'].get(str(year['id']), 0)}) · {branch('/library', academic_year=year['id'])}"
                          for year in navigation["academic_years"])
         elif filters.get("study_year"):
-            lines = (f"{course['name']} · {branch('/library browse', course=course['id'])}" for course in navigation["courses"])
+            lines = (f"{course['name']} ({counts['courses'].get(str(course['id']), 0)}) · {branch('/library browse', course=course['id'])}"
+                     for course in navigation["courses"])
         else:
-            lines = (f"السنة {year['id']} · {branch('/library browse', study_year=year['id'])}" for year in navigation["study_years"])
+            lines = (f"السنة {year['id']} ({counts['study_years'].get(str(year['id']), 0)}) · {branch('/library browse', study_year=year['id'])}"
+                     for year in navigation["study_years"])
         return _page_lines(lines, page, command_text, empty)
 
-    catalogue = content.catalogue(page=page, per_page=4, **filters)
+    catalogue = content.catalogue(page=page, per_page=4, search=search_term, **filters)
     lines = []
     for item in catalogue["data"]:
-        labels = [item["title"][:160], item["course"][:100], content.MATERIAL_TYPES[item["category"]], item["academic_year"]]
+        submitted = f"{item['submitted_at']:%Y-%m-%d}" if item.get("submitted_at") else None
+        labels = [item["title"][:160], item["course"][:100], f"السنة {item['study_year']}",
+                  content.MATERIAL_TYPES[item["category"]],
+                  content.SOURCE_CLASSES.get(item["source_class"], item["attribution"]),
+                  item["attribution"] if item["source_class"] == "contribution" else None,
+                  submitted, item["academic_year"]]
         if item["archived_at"]:
             labels.append("نسخة مؤرشفة")
         url = f"{origin}/library/{item['id']}"
@@ -387,12 +502,30 @@ def _student_command(actor, name, argument):
         return identity.profile(account)["display_name"]
     if name in {"/results", "/report", "/progress"}:
         args, page = _page_argument(argument)
-        result = academic.student_results(account, course=_id(args) if name == "/results" and args else None)
+        course_filter = year_filter = None
+        if name == "/results" and args:
+            if args.isdecimal():
+                course_filter = _id(args)
+            else:
+                for token in args.split():
+                    key, sep, value = token.partition("=")
+                    require(sep and key in {"course", "year"}, 422)
+                    if key == "course":
+                        require(course_filter is None, 422)
+                        course_filter = _id(value)
+                    else:
+                        require(year_filter is None, 422)
+                        year_filter = _id(value)
+        result = academic.student_results(account, course=course_filter, year=year_filter)
         if name == "/progress":
             bars = ["تطوّر النتائج · متوسط أحدث علامة رقمية لكل مقرر"]
             for row in result["progress"]:
                 filled = round(float(row["mean"]) / 10)
-                bars.append(f"{row['year']} · {row['mean']}%\n" + "■" * filled + "□" * (10 - filled))
+                extra = f" · المقررات {row['courses']}"
+                if row.get("carried_courses") is not None:
+                    extra += f" · محمول {row['carried_courses']}"
+                bars.append(f"{row['year']} · {academic.format_percentage(row['mean'])}{extra}\n"
+                            + "■" * filled + "□" * (10 - filled))
             return _page_lines(bars, page, name, "لا توجد علامات رقمية منشورة.") if len(bars) > 1 else "لا توجد علامات رقمية منشورة."
         if name == "/report":
             scope = _id(argument) if argument else None
@@ -405,23 +538,49 @@ def _student_command(actor, name, argument):
         for row in result["attempts"]:
             mark = row["final_mark"] if row["final_mark"] is not None else "قيد التحقق"
             suffix = " · قيد التحديث" if row["phase"] == "updating" else ""
-            marks.append(f"{row['course']} · {row['academic_year']} · {row['session']} · {mark}{suffix}"
+            marks.append(f"{row['course']} · السنة {row['study_year']} · {row['academic_year']} · {row['session']} · {mark}{suffix}"
                          f" · نشر الكلية {row['publication_version']}")
         marks.extend(f"{row['course']} · {row['academic_year']} · {row['session']} · قيد التحقق" for row in result["pending"])
+        evaluation = result["evaluation"]
+        if marks and evaluation["state"] == "pending":
+            previous = evaluation.get("previous_result") or {}
+            line = "التقييم الدراسي قيد التحديث"
+            if previous.get("cumulative") is not None and evaluation.get("computed_at") is not None:
+                pct = academic.format_percentage(previous["cumulative"])
+                line += f" · المعدل التراكمي السابق {pct} · {localtime(evaluation['computed_at']):%Y-%m-%d}"
+            marks.append(line)
         return _page_lines(marks, page, f"{name} {args}".rstrip(), "لا توجد نتائج متاحة لحسابك.")
     if name == "/library":
         return _library_command(argument, origin)
     if name in {"/zanqa", "/software"}:
         return _student_resources(name, argument, origin)
     if name == "/tips":
-        return "\n\n".join(f"{row['title']} · {row['academic_year']}\n{row['body']}"
+        return "\n\n".join(" · ".join(filter(None, (row["title"], row["academic_year"]))) + f"\n{row['body']}"
                            for row in content.published_tips(_id(argument))[:2]) or "لا توجد نصائح لهذا المقرر."
     if name == "/tip_draft":
-        course, year, rights, message = _split(argument, 4)
+        course, second, rest = _split(argument, 3)
+        if re.fullmatch(r"[0-9]{4}", second):
+            year = _id(second)
+            require(1900 <= year <= 2200, 422)
+            rights, message = _split(rest, 2)
+        else:
+            year = None
+            rights, message = second, rest
         title, divider, body = message.partition("|")
-        require(divider and 1900 <= _id(year) <= 2200, 422)
-        entry = content.create_tip(account, _id(course), _id(year), _evidence(rights), title, body)
+        require(divider, 422)
+        entry = content.create_tip(account, _id(course), year, _evidence(rights), title, body)
         return f"تم حفظ المسودة. لإرسالها للمراجعة · /tip_submit {entry}"
+    if name == "/software_draft":
+        parts = [p.strip() for p in argument.split("|")]
+        require(len(parts) in (7, 8), 422)
+        course_id = _id(parts[0])
+        title, url, platform, version, requirements, steps_raw = parts[1:7]
+        description = parts[7] if len(parts) == 8 else ""
+        steps = [s.strip() for s in steps_raw.split(";") if s.strip()]
+        entry = content.submit_software_guide(account, course_id, title, url, description,
+                                              platform=platform or None, version=version or None,
+                                              requirements=requirements or None, setup_steps=steps)
+        return f"أُرسل دليل البرنامج للمراجعة · {entry}"
     if name == "/tip_edit":
         entry, message = _split(argument, 2)
         title, divider, body = message.partition("|")
@@ -489,6 +648,8 @@ def _student_command(actor, name, argument):
         lines = (f"{assessment['scope_id']} · {assessment['academic_year']} · {assessment['session']}"
                  for assessment in content.guide_assessments(_id(args)))
         return _page_lines(lines, page, f"{name} {args}", "لا توجد دورات لها مصادر مراجعة معتمدة.")
+    if name == "/guide_refresh":
+        return "عرض حالة الطلب المحدّث · /guide_status " + content.refresh_guide(account, _uuid(argument))
     args, phase_page = _page_argument(argument)
     guide = content.guide_detail(account, _uuid(args))
     plan = guide.get("plan", {})
@@ -500,23 +661,37 @@ def _student_command(actor, name, argument):
         lines = [item["quote"] for item in guide["guide"] or []]
         if plan:
             lines[:0] = [f"خطة المراجعة بالمقتطفات · {plan['review_minutes']} دقيقة", *plan["steps"]]
-    if guide["state"] == "queued":
+    if guide["state"] == "ready":
+        meta = []
+        if guide.get("generated_at"):
+            meta.append(f"وقت التوليد · {localtime(guide['generated_at']):%Y-%m-%d %H:%M}")
+        if guide.get("model_version"):
+            meta.append(f"النموذج · {guide['model_version']}")
+        if meta:
+            lines.insert(0, " · ".join(meta))
+        if guide.get("uncertainty"):
+            lines.append(guide["uncertainty"])
+        if guide.get("missing_topics"):
+            lines.append("محاور دون تغطية كافية · " + "، ".join(guide["missing_topics"]))
+    elif guide["state"] == "queued":
         lines.insert(0, "الدليل قيد الإعداد.")
     elif guide["state"] == "source_only":
         lines.insert(0, "الدليل غير متاح. يمكنك الرجوع إلى المصادر أدناه." if guide["sources"]
                      else "دليل المراجعة غير متاح حالياً.")
+        lines.append(f"إعادة التوليد · /guide_refresh {guide['id']}")
     if assessment := guide.get("assessment"):
         lines.insert(0, f"{assessment['academic_year']} · {assessment['session']}")
-    lines.extend(f"{source['title']} · {origin}/library/{source['id']}" for source in guide["sources"])
+    lines.extend(f"{source['title']} · {origin}/library/{source['id']} · /report_content {source['id']} incorrect"
+                 for source in guide["sources"])
     return _page_lines(lines, phase_page, f"{name} {args}", "دليل المراجعة غير متاح حالياً.")
 
 
-_STUDENT = {"/results", "/profile", "/report", "/progress", "/evaluation", "/courses", "/find_record", "/directory", "/library", "/zanqa", "/software", "/rankings", "/guide", "/guide_status", "/guide_exams", "/claim",
+_STUDENT = {"/results", "/profile", "/report", "/progress", "/evaluation", "/courses", "/find_record", "/directory", "/library", "/zanqa", "/software", "/software_draft", "/rankings", "/guide", "/guide_status", "/guide_refresh", "/guide_exams", "/claim",
             "/claim_candidates", "/select_candidate", "/provisional", "/tips", "/tip_draft", "/tip_edit",
             "/tip_submit", "/my_tips", "/report_status", "/report_content", "/my_contributions", "/contribution_status"}
 _EVIDENCED_ACTIONS = {
     "/approve_claim": ("identity", lambda actor, ref, proof: identity.approve_claim(ref, actor, proof)),
-    "/activate_policy": ("policy", lambda actor, ref, proof: academic.activate_policy(ref, actor, proof)),
+    "/reject_claim": ("identity", lambda actor, ref, proof: identity.reject_claim(ref, actor, proof)),
     "/resend": ("alerts", lambda actor, ref, proof: operations.resend(actor, ref, proof, proof.startswith("CONFIRM_UNKNOWN:"))),
     "/approve_content": ("content", lambda actor, ref, proof: content.review_contribution(actor, ref, proof, True)),
     "/reject_content": ("content", lambda actor, ref, proof: content.review_contribution(actor, ref, proof, False)),
@@ -526,11 +701,11 @@ _EVIDENCED_ACTIONS = {
 
 
 _ADMIN_HELP = {
-    "operations": "/health · /metrics · /stats · /operation ID · /operation_evidence ID · /retry_outbox ID EVIDENCE · /row_reviews ID [AFTER] · /reextract ID EVIDENCE · /pause ID REASON · /resume ID REASON · /rescan ROOT EVIDENCE · /sources [AFTER]",
+    "operations": "/health · /metrics · /stats · /operation ID · /operation_evidence ID · /retry_outbox ID EVIDENCE · /row_reviews ID [AFTER] · /resolve_row JOB ATTEMPT KEY RESOLUTION EVIDENCE · /reextract ID EVIDENCE · /pause ID REASON · /resume ID REASON · /rescan ROOT EVIDENCE · /sources [AFTER]",
     "publication": "/source_priority SCOPE · /copies SCOPE [AFTER] · /reconcile_copy COPY EVIDENCE · /source_root ROOT enable|disable EVIDENCE",
-    "identity": "/users [AFTER] · /registration_audit [AFTER] · /claim_invite ACCOUNT RECORD EVIDENCE · /approve_claim ID EVIDENCE",
-    "policy": "/policies [AFTER] · /policy ID · /stage_policy JSON · /activate_policy ID EVIDENCE · /confirm_year_end RECORD YEAR STUDY_YEAR EVIDENCE · /carried_override RECORD YEAR COURSE add|remove REASON EVIDENCE",
-    "content": "/moderation · /review_content ID · /material_reports · /review_material_report ID withdraw|dismiss EVIDENCE · /review_tip ID · /moderate_tip ID approve|reject|withdraw EVIDENCE · /approve_content ID EVIDENCE · /reject_content ID EVIDENCE · /takedown ID EVIDENCE · /curate · /curate_software · /curated COURSE [p2] · /withdraw_resource ID EVIDENCE · /approve_excerpt",
+    "identity": "/users [AFTER] · /registration_audit [AFTER] · /pending_claims [AFTER] · /claim_invite ACCOUNT RECORD EVIDENCE · /approve_claim ID EVIDENCE · /reject_claim ID EVIDENCE · /relink_account ACCOUNT RECORD EVIDENCE · /row_identity JOB ROW_REF EXAM UNIV_ID EVIDENCE ORIGIN | NAME",
+    "policy": "/policies [AFTER] · /policy ID · /stage_policy JSON · /activate_policy ID EVIDENCE [retro=PROOF] · /rollback_policy ID EVIDENCE REASON [retro=PROOF] · /promotion_override YEAR LIMIT REASON EVIDENCE [retro=PROOF] · /confirm_year_end RECORD YEAR STUDY_YEAR EVIDENCE · /carried_override RECORD YEAR COURSE add|remove REASON EVIDENCE",
+    "content": "/moderation · /review_content ID · /moderate_resource ID approve|reject|withdraw EVIDENCE · /material_reports · /review_material_report ID withdraw|dismiss EVIDENCE · /review_tip ID · /moderate_tip ID approve|reject|withdraw EVIDENCE · /approve_content ID EVIDENCE · /reject_content ID EVIDENCE · /takedown ID EVIDENCE · /curate · /curate_software · /curated COURSE [p2] · /withdraw_resource ID EVIDENCE · /approve_excerpt",
     "alerts": "/resend ID EVIDENCE",
 }
 
@@ -541,7 +716,7 @@ def _help(actor):
         lines.append("/rankings [overall] · /rankings study_year YEAR/ACADEMIC_YEAR · /rankings department CODE/YEAR/ACADEMIC_YEAR · /rankings course SCOPE")
     lines.extend(["/register PHONE · /verify_phone CODE · /account_recovery [PHONE] · /account_recovery_status · /bind CODE",
                   "/courses NAME · /results [COURSE] [p2] · /evaluation · /find_record NAME | year=ID exam=NUMBER course=ID",
-                  "/library [course=ID study_year=1 academic_year=ID department=CODE semester=1 archive=1]"])
+                  "/library [course=ID study_year=1 academic_year=ID department=CODE semester=1 archive=1] [| SEARCH]"])
     if config("record_directory_approval"):
         lines.append("/directory NAME | year=ID exam=NUMBER course=ID")
     if config("content_reads"):
@@ -593,8 +768,14 @@ def _listing(rows, command_name, cursor_key):
 
 
 def _admin_listing(actor, name, argument):
-    scope = "identity" if name in {"/users", "/registration_audit"} else "operations" if name == "/sources" else "publication"
+    scope = "identity" if name in {"/users", "/registration_audit", "/pending_claims"} else "operations" if name == "/sources" else "publication"
     _with_scope(actor, scope)
+    if name == "/pending_claims":
+        rows = query("""
+            SELECT id,account_id,record_id,created_at FROM faheem_mvp.record_claims
+            WHERE state='pending' AND id>%s ORDER BY id LIMIT 16
+        """, (_uuid(argument) if argument else "00000000-0000-0000-0000-000000000000",))
+        return _listing(rows, name, "id")
     if name == "/users":
         rows = query("""
             SELECT a.id,a.created_at,EXISTS (SELECT 1 FROM faheem_mvp.telegram_bindings b WHERE b.account_id=a.id) AS bound,
@@ -604,11 +785,31 @@ def _admin_listing(actor, name, argument):
         identity.audit("admin_user_list_read", actor, "students")
         return _listing(rows, name, "id")
     if name == "/registration_audit":
-        rows = query("""
-            SELECT id,created_at FROM faheem_mvp.security_audit WHERE action='student_registered' AND id>%s
-            ORDER BY id LIMIT 16
-        """, (_id(argument) if argument else 0,))
-        identity.audit("registration_audit_read", actor, "registrations")
+        after = 0
+        action_filter = "student_registered"
+        date_filter = None
+        for token in argument.split():
+            if re.fullmatch(r"[0-9]{1,19}", token):
+                after = _id(token)
+            else:
+                key, sep, value = token.partition("=")
+                require(sep and key in {"action", "date"}, 422)
+                if key == "action":
+                    require(re.fullmatch(r"[a-z_]{3,64}", value), 422)
+                    action_filter = value
+                else:
+                    require(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value), 422)
+                    date_filter = value
+        where = ["action=%s", "id>%s"]
+        params = [action_filter, after]
+        if date_filter:
+            where.append("created_at::date=%s::date")
+            params.append(date_filter)
+        rows = query(f"""
+            SELECT id,action,created_at FROM faheem_mvp.security_audit
+            WHERE {' AND '.join(where)} ORDER BY id LIMIT 16
+        """, tuple(params))
+        identity.audit("registration_audit_read", actor, action_filter)
         return _listing(rows, name, "id")
     if name == "/sources":
         require(not argument or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", argument), 422)
@@ -630,7 +831,7 @@ def _admin_listing(actor, name, argument):
         return encoded({key: source[key] for key in ("id", "root_id", "revision_id", "availability", "modified_at", "created_at")}
                        if source else {})
     rows = query("""
-        SELECT m.id,m.revision_id,m.revoked_at,m.deletion_verified_at,c.state,c.checked_at
+        SELECT m.id,m.revision_id,m.folder_id,m.revoked_at,m.deletion_verified_at,c.state,c.checked_at
         FROM faheem_mvp.managed_copies m JOIN faheem_mvp.source_revisions r ON r.id=m.revision_id
         JOIN faheem_mvp.drive_files f ON f.id=r.file_id LEFT JOIN faheem_mvp.managed_copy_checks c
              ON c.kind='marks' AND c.reference=m.id::text
@@ -645,18 +846,28 @@ def command(actor, text, document=None):
         require(name == "/contribute", 422)
         account = identity.telegram_account(actor)
         course, rights, title = _split(argument, 3)
-        year, category = None, "summary"
-        if title.startswith("year="):
-            year_option, category_option, title = _split(title, 3)
-            require(category_option.startswith("type="), 422)
-            year, category = _id(year_option[5:]), category_option[5:]
-            require(1900 <= year <= 2200, 422)
+        year, category, attribution_consent = None, "summary", True
+        while title.startswith(("year=", "type=", "public=")):
+            option, _, rest = title.partition(" ")
+            key, _, val = option.partition("=")
+            require(rest and val, 422)
+            if key == "year":
+                require(year is None, 422)
+                year = _id(val)
+                require(1900 <= year <= 2200, 422)
+            elif key == "type":
+                category = val
+            else:
+                require(val in {"0", "1"}, 422)
+                attribution_consent = val == "1"
+            title = rest.strip()
         require(account and 3 <= len(title) <= 150 and len(rights) <= 100, 422)
-        entry = content.submit_contribution(account, _id(course), title, _evidence(rights), document, year=year, category=category)
+        entry = content.submit_contribution(account, _id(course), title, _evidence(rights), document,
+                                            year=year, category=category, attribution_consent=attribution_consent)
         return f"أُرسلت المساهمة إلى المشرف للمراجعة · /contribution_status {entry}"
     if name in _STUDENT:
         return _student_command(actor, name, argument)
-    if name in {"/users", "/registration_audit", "/sources", "/source_priority", "/copies"}:
+    if name in {"/users", "/registration_audit", "/pending_claims", "/sources", "/source_priority", "/copies"}:
         return _admin_listing(actor, name, argument)
     if name == "/rescan":
         root, proof = _split(argument, 2)
@@ -668,8 +879,8 @@ def command(actor, text, document=None):
     if name == "/source_root":
         _with_scope(actor, "publication")
         root, state, proof = _split(argument, 3)
-        operations.set_root_active(actor, root, state, _evidence(proof))
-        return "تم تحديث حالة المصدر."
+        changed = operations.set_root_active(actor, root, state, _evidence(proof))
+        return "تم تحديث حالة المصدر." if changed else "حالة المصدر مطابقة مسبقاً."
     if name == "/reextract":
         ref, proof = _split(argument, 2)
         return "طلب إعادة الاستخراج · " + operations.reextract(actor, _uuid(ref), _evidence(proof))
@@ -702,6 +913,13 @@ def command(actor, text, document=None):
         ref, attempt, key, resolution, evidence = _split(argument, 5)
         operations.resolve_row_review(actor, _uuid(ref), _id(attempt), key, resolution, _evidence(evidence))
         return "تم تسجيل قرار مراجعة الصف."
+    if name == "/row_identity":
+        left, _, official_name = argument.partition("|")
+        ref, row_ref, exam, university_id, evidence, origin = _split(left.strip(), 6)
+        identity_repair.stage_identity_intent(
+            actor, _uuid(ref), row_ref, exam, university_id, official_name.strip(), _evidence(evidence), origin,
+        )
+        return "تم تسجيل اعتماد الهوية الرسمية للنشر القادم."
     if name in {"/merge_records", "/split_record"}:
         if name == "/merge_records":
             source, target, proof = _split(argument, 3)
@@ -717,12 +935,13 @@ def command(actor, text, document=None):
         identity_repair.move_official_identity(actor, _id(source), _id(target), _evidence(proof),
                                                year=_id(year), keep_exam=exam)
         return "تم تسجيل قرار تعارض الأرقام الامتحانية."
-    if name in {"/moderation", "/review_tip", "/moderate_tip"}:
+    if name in {"/moderation", "/review_tip", "/moderate_tip", "/moderate_resource"}:
         _with_scope(actor, "content")
         if name == "/moderation":
             rows = query("""
                 SELECT id,course_id,created_at,'pdf' AS kind FROM faheem_mvp.contributions WHERE state='submitted'
                 UNION ALL SELECT id,course_id,updated_at,'tip' AS kind FROM faheem_mvp.study_tips WHERE state='submitted'
+                UNION ALL SELECT id,course_id,now(),'software' AS kind FROM faheem_mvp.course_resources WHERE state='submitted'
                 ORDER BY created_at,id LIMIT 15
             """)
             return "\n".join(encoded(row) for row in rows) or "لا توجد مساهمات تنتظر المراجعة."
@@ -733,6 +952,9 @@ def command(actor, text, document=None):
             require(tip, 404)
             return f"{tip['title']} · {tip['state']} · {tip['rights_ref']}\n{tip['body']}"
         ref, action, evidence = _split(argument, 3)
+        if name == "/moderate_resource":
+            content.moderate_resource(actor, _uuid(ref), _evidence(evidence), action)
+            return "تم تسجيل قرار مراجعة المورد."
         content.moderate_tip(actor, _uuid(ref), _evidence(evidence), action)
         return "تم تسجيل قرار المراجعة."
     if name == "/review_content":
@@ -796,6 +1018,11 @@ def command(actor, text, document=None):
         _with_scope(actor, "identity")
         account, record, proof = _split(argument, 3)
         return "رمز طلب الربط · " + identity.invite_claim(actor, _id(account), _id(record), _evidence(proof))
+    if name == "/relink_account":
+        _with_scope(actor, "identity")
+        account, record, proof = _split(argument, 3)
+        identity.relink_account(actor, _id(account), _id(record), _evidence(proof))
+        return "تم استبدال وربط السجل الأكاديمي."
     if name == "/confirm_year_end":
         _with_scope(actor, "policy")
         record, year, study, proof = _split(argument, 4)
@@ -805,7 +1032,8 @@ def command(actor, text, document=None):
         _with_scope(actor, "policy")
         if name == "/policies":
             rows = query("""
-                SELECT id,version,first_year,last_year,activated_at FROM faheem_mvp.academic_policies
+                SELECT id,version,first_year,last_year,activated_at,superseded_at,rolled_back_at
+                FROM faheem_mvp.academic_policies
                 WHERE id>%s ORDER BY id LIMIT 16
             """, (_uuid(argument) if argument else "00000000-0000-0000-0000-000000000000",))
             return _listing(rows, name, "id")
@@ -816,7 +1044,39 @@ def command(actor, text, document=None):
         except ValueError:
             require(False, 422, "POLICY_JSON_INVALID")
         return "تم حفظ مسودة القواعد · /policy " + academic.stage_policy(data, actor=actor)
+    if name == "/activate_policy":
+        _with_scope(actor, "policy")
+        parts = argument.split()
+        require(len(parts) in (2, 3), 422)
+        retro = None
+        if len(parts) == 3:
+            require(parts[2].startswith("retro="), 422)
+            retro = _evidence(parts[2][6:])
+        academic.activate_policy(_uuid(parts[0]), actor, _evidence(parts[1]), retroactive_authority=retro)
+        return "تم تفعيل القواعد وإرسال التقييم لإعادة الحساب."
+    if name == "/rollback_policy":
+        _with_scope(actor, "policy")
+        parts = argument.split()
+        require(len(parts) in (3, 4), 422)
+        retro = None
+        if len(parts) == 4:
+            require(parts[3].startswith("retro="), 422)
+            retro = _evidence(parts[3][6:])
+        restored = academic.rollback_policy(_uuid(parts[0]), actor, _evidence(parts[1]), parts[2], retroactive_authority=retro)
+        return "تم التراجع عن القواعد واستعادة النسخة السابقة." if restored else "تم التراجع عن القواعد بنجاح."
+    if name == "/promotion_override":
+        _with_scope(actor, "policy")
+        parts = argument.split()
+        require(len(parts) in (4, 5), 422)
+        retro = None
+        if len(parts) == 5:
+            require(parts[4].startswith("retro="), 422)
+            retro = _evidence(parts[4][6:])
+        entry = academic.set_promotion_override(actor, _id(parts[0]), _id(parts[1], allow_zero=True),
+                                                parts[2], _evidence(parts[3]), retroactive_authority=retro)
+        return f"تم تسجيل تعديل حد الحمل السنوي ({entry}) وإرسال التقييم لإعادة الحساب."
     if name == "/carried_override":
+        _with_scope(actor, "policy")
         record, year, course, action, reason, evidence = _split(argument, 6)
         require(action in {"add", "remove"}, 422)
         academic.set_carried_override(actor, _id(record), _id(year), _id(course), action == "add", reason, _evidence(evidence))
@@ -824,8 +1084,19 @@ def command(actor, text, document=None):
     if name == "/curate":
         _with_scope(actor, "content")
         course, kind, ref, proof, message = _split(argument, 5)
+        section, revision_day = None, None
+        while message.startswith(("section=", "day=")):
+            option, _, rest = message.partition(" ")
+            key, _, val = option.partition("=")
+            require(rest and val, 422)
+            if key == "section":
+                section = val
+            else:
+                revision_day = _id(val)
+            message = rest.strip()
         title, _, description = message.partition("|")
-        return "تم اعتماد المورد · " + content.curate(actor, _id(course), kind, ref, title.strip(), _evidence(proof), description.strip())
+        return "تم اعتماد المورد · " + content.curate(actor, _id(course), kind, ref, title.strip(), _evidence(proof),
+                                                    description.strip(), zanqa_section=section, revision_day=revision_day)
     if name == "/curate_software":
         _with_scope(actor, "content")
         course, url, proof, fields = _split(argument, 4)
