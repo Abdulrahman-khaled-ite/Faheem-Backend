@@ -72,10 +72,9 @@
     {% if board.as_of %}<small>آخر تحديث · <time datetime="{{ board.as_of|date:'c' }}"><bdi>{{ board.as_of|date:'Y-m-d H:i' }}</bdi></time></small>{% endif %}
     {% if board.policy_versions %}<small>نسخة القواعد · <bdi>{{ board.policy_versions|join:"، " }}</bdi></small>{% endif %}
     {% if board.context.publication_version %}<small>نسخة النشر · <bdi>{{ board.context.publication_version }}</bdi></small>{% endif %}
-    {% if board.state == 'updating' %}<p role="status">الترتيب قيد التحديث. تظهر النتائج الجاهزة حالياً فقط.</p>{% endif %}
-    {% if board.state == 'pending' %}<p role="status">النتائج الرسمية قيد الانتظار.</p>{% endif %}
+    {% if board.state == 'updating' or board.state == 'pending' or board.state == 'ready' %}<p role="status">{{ board.wording.freshness }}</p>{% endif %}
     {% if board.items %}
-        <p class="ranking-ties">الدرجات المتساوية تشترك في المرتبة.</p>
+        <p class="ranking-ties">{{ board.wording.ties }} {{ board.wording.disclosure }} {{ board.wording.limit }}</p>
         <table class="ranking-table" aria-labelledby="ranking-results">
             <thead><tr><th scope="col">المرتبة</th><th scope="col">الرمز</th><th scope="col">{% if scope == 'course' %}العلامة{% else %}المعدل{% endif %}</th></tr></thead>
             <tbody>
@@ -85,7 +84,7 @@
             </tbody>
         </table>
     {% elif board.state == 'empty' %}
-        <p>لا يتوفر ترتيب لهذا النطاق.</p>
+        <p>{{ board.wording.freshness }}</p>
     {% endif %}
 </section>
 {% endif %}

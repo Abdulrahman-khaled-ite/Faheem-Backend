@@ -16,7 +16,8 @@ from django.utils.timezone import now
 from .http import rate_limit
 from .publication import emit
 from .support import (
-    Rejected, arabic_key, config, digest, digits, execute, insert, like_pattern, one, query, recovery_held, require, seal, unseal,
+    Rejected, arabic_key, config, digest, digits, execute, insert, is_policy_approved,
+    like_pattern, one, query, recovery_held, require, seal, unseal,
 )
 
 
@@ -71,8 +72,9 @@ def audit(action, actor, subject, evidence=None):
 
 def challenge(kind, account=None, phone=None, *, telegram_id=None):
     token = secrets.token_hex(32)
+    ttl = timedelta(minutes=config("challenge_ttl_minutes"))
     insert("identity_challenges", {"digest": digest(token), "kind": kind, "account_id": account,
-        "phone": phone, "expires_at": now() + timedelta(minutes=10), "telegram_id": telegram_id,
+        "phone": phone, "expires_at": now() + ttl, "telegram_id": telegram_id,
         "encrypted_nonce": seal(token.encode()) if telegram_id is not None else None})
     return token
 
@@ -189,15 +191,15 @@ def _apply_activation_record(account, name, *, challenge_digest=None, record_mod
         record = _insert_provisional_record(account, name)
         audit("provisional_record_linked", account, record)
         return record
-    require(config("academic_claims") and config("claim_candidate_approval"), 503)
+    require(claim_candidate_mode(), 503)
     require(challenge_digest and isinstance(candidate, str) and TOKEN.fullmatch(candidate), 422)
     hashed = digest(candidate)
     row = one("""
-        SELECT record_id FROM faheem_mvp.claim_candidates
+        SELECT record_id,match_basis,match_count FROM faheem_mvp.claim_candidates
         WHERE digest=%s AND challenge_digest=%s AND expires_at>now() AND consumed_at IS NULL FOR UPDATE
     """, (hashed, challenge_digest))
     require(row and _official_record(row["record_id"], lock=True), 422)
-    claim = _pending_claim(account, row["record_id"])
+    claim = _pending_claim(account, row["record_id"], match_basis=row["match_basis"], match_count=row["match_count"])
     execute("UPDATE faheem_mvp.claim_candidates SET consumed_at=now(), account_id=%s WHERE digest=%s", (account, hashed))
     audit("academic_candidate_claim_requested", account, claim)
     return claim
@@ -226,12 +228,12 @@ def register(phone, name, password, token, proof=None, verifier=None, *, record_
         return session
 
 
-def _reserve_phone_proof(reference):
+def _reserve_phone_proof(reference, kind="phone"):
     return execute("""
         UPDATE faheem_mvp.identity_challenges SET proof_attempts=proof_attempts+1
-        WHERE digest=%s AND kind='phone' AND consumed_at IS NULL AND verified_evidence IS NULL
+        WHERE digest=%s AND kind=%s AND consumed_at IS NULL AND verified_evidence IS NULL
           AND expires_at>now() AND proof_attempts<%s
-    """, (reference, config("phone_proof_attempts")))
+    """, (reference, kind, config("phone_proof_attempts")))
 
 
 def begin_telegram_registration(telegram_id, phone, verifier=None):
@@ -416,7 +418,8 @@ def queue_telegram_recovery(telegram_id):
 
 
 def _prepare_reset_delivery(request):
-    if not request["encrypted_phone"] or request["requested_at"] < now() - timedelta(minutes=10):
+    challenge_ttl = timedelta(minutes=config("challenge_ttl_minutes"))
+    if not request["encrypted_phone"] or request["requested_at"] < now() - challenge_ttl:
         return None
     try:
         phone = unseal(request["encrypted_phone"]).decode()
@@ -428,7 +431,7 @@ def _prepare_reset_delivery(request):
     account_id = account["id"]
     if one("""
         SELECT 1 FROM faheem_mvp.security_audit WHERE actor_id=%s AND subject_ref=%s
-        AND action IN ('password_reset','password_changed') AND created_at>=%s LIMIT 1
+        AND action IN ('password_reset','password_changed','lost_chat_recovered') AND created_at>=%s LIMIT 1
     """, (account_id, str(account_id), request["requested_at"])):
         return None
     binding = bound_telegram(account_id)
@@ -451,7 +454,7 @@ def _prepare_reset_delivery(request):
     if one("""
         SELECT 1 FROM faheem_mvp.identity_challenges WHERE account_id=%s AND kind='reset' AND consumed_at IS NULL
         AND expires_at>%s AND NOT EXISTS (SELECT 1 FROM faheem_mvp.password_reset_deliveries WHERE account_id=%s)
-    """, (account_id, cutoff + timedelta(minutes=10), account_id)):
+    """, (account_id, cutoff + challenge_ttl, account_id)):
         return None
     execute("""
         UPDATE faheem_mvp.identity_challenges SET consumed_at=now()
@@ -553,14 +556,104 @@ def change_password(account, current, password):
     _change_password(account, password_hash, "password_changed")
 
 
+def lost_chat_recovery_enabled():
+    return is_policy_approved(config("lost_chat_recovery_approval")) and is_policy_approved(config("phone_verifier_approval"))
+
+
+def begin_lost_chat_recovery(phone, verifier=None):
+    """Issue a uniform phone-ownership challenge for lost-chat recovery without disclosing account existence."""
+    require(lost_chat_recovery_enabled(), 503, "LOST_CHAT_RECOVERY_DISABLED")
+    phone = phone_number(phone)
+    rate_limit(f"lost-chat-recovery:{phone}", 3)
+    verifier = verifier or ApprovedPhoneVerifier()
+    with transaction.atomic():
+        token = challenge("lost_chat", phone=phone)
+        verifier.start(phone, token)
+    return token
+
+
+def complete_lost_chat_recovery(phone, token, proof, password, verifier=None):
+    """Verify phone ownership via U04, revoke old Telegram binding and sessions, and reset credentials atomically."""
+    require(lost_chat_recovery_enabled(), 503, "LOST_CHAT_RECOVERY_DISABLED")
+    phone = phone_number(phone)
+    require(TOKEN.fullmatch(token) and isinstance(proof, str) and 1 <= len(proof) <= 150 and proof.isprintable(), 422)
+    password_hash = _password(password)
+    token_digest = digest(token)
+    pending = one("""
+        SELECT 1 FROM faheem_mvp.identity_challenges
+        WHERE digest=%s AND kind='lost_chat' AND phone=%s AND consumed_at IS NULL AND expires_at>now()
+    """, (token_digest, phone))
+    require(pending, 422)
+    require(_reserve_phone_proof(token_digest, kind="lost_chat"), 429, "PHONE_PROOF_LIMIT_EXCEEDED")
+    evidence = (verifier or ApprovedPhoneVerifier()).verify(phone, token, proof)
+    require(isinstance(evidence, str) and EVIDENCE.fullmatch(evidence), 422)
+    with transaction.atomic():
+        row = one("""
+            SELECT digest FROM faheem_mvp.identity_challenges
+            WHERE digest=%s AND kind='lost_chat' AND phone=%s AND consumed_at IS NULL AND expires_at>now() FOR UPDATE
+        """, (token_digest, phone))
+        require(row, 422)
+        execute("""
+            UPDATE faheem_mvp.identity_challenges SET consumed_at=now(), encrypted_nonce=NULL, verified_evidence=NULL
+            WHERE digest=%s
+        """, (token_digest,))
+        account = one("SELECT id FROM faheem_mvp.student_accounts WHERE phone=%s FOR UPDATE", (phone,))
+        require(account, 422)
+        account_id = account["id"]
+        if execute("DELETE FROM faheem_mvp.telegram_bindings WHERE account_id=%s", (account_id,)):
+            audit("telegram_binding_revoked", account_id, account_id, evidence)
+        execute("UPDATE faheem_mvp.student_accounts SET password_hash=%s WHERE id=%s", (password_hash, account_id))
+        execute("DELETE FROM faheem_mvp.student_sessions WHERE account_id=%s", (account_id,))
+        execute("UPDATE faheem_mvp.identity_challenges SET consumed_at=now() WHERE account_id=%s AND consumed_at IS NULL",
+                (account_id,))
+        audit("lost_chat_recovered", account_id, account_id, evidence)
+
+
+@transaction.atomic
+def recover_lost_chat(actor, account_id, evidence):
+    """Audited Admin lost-chat clearance: unbind Telegram, kill sessions, and issue one-time reset code."""
+    require(isinstance(evidence, str) and EVIDENCE.fullmatch(evidence), 422)
+    require(one("SELECT id FROM faheem_mvp.student_accounts WHERE id=%s FOR UPDATE", (account_id,)), 404)
+    if execute("DELETE FROM faheem_mvp.telegram_bindings WHERE account_id=%s", (account_id,)):
+        audit("telegram_binding_revoked", actor, account_id, evidence)
+    execute("DELETE FROM faheem_mvp.student_sessions WHERE account_id=%s", (account_id,))
+    execute("""
+        UPDATE faheem_mvp.identity_challenges SET consumed_at=now(), encrypted_nonce=NULL, verified_evidence=NULL
+        WHERE account_id=%s AND consumed_at IS NULL
+    """, (account_id,))
+    token = challenge("reset", account_id)
+    audit("lost_chat_recovery_issued", actor, account_id, evidence)
+    return token
+
+
 def _official_record(record, lock=False):
     suffix = " FOR UPDATE" if lock else ""
     return one("SELECT id FROM faheem_mvp.academic_records WHERE id=%s AND provenance='faculty' AND replaced_by IS NULL" + suffix, (record,))
 
 
+def _normalize_university_id(university_id):
+    if university_id is None:
+        return None
+    value = digits(university_id.strip())
+    if not value:
+        return None
+    require(re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", value), 422)
+    return value
+
+
+def claim_candidate_mode():
+    if not (config("academic_claims") and is_policy_approved(config("claim_candidate_approval"))):
+        return ""
+    raw = config("claim_candidate_approval")
+    if isinstance(raw, str) and raw.strip().lower() in {"exact_id", "exact_id_only"}:
+        return "exact_id_only"
+    return "name_or_id"
+
+
 @transaction.atomic
 def invite_claim(actor, account, record, evidence):
     require(config("academic_claims"), 503)
+    require(isinstance(evidence, str) and EVIDENCE.fullmatch(evidence), 422)
     require(one("SELECT id FROM faheem_mvp.student_accounts WHERE id=%s", (account,)) and _official_record(record), 422)
     token = secrets.token_hex(32)
     insert("record_claim_invitations", {"digest": digest(token), "account_id": account, "record_id": record,
@@ -579,56 +672,96 @@ def request_claim(account, code):
         AND expires_at>now() AND consumed_at IS NULL FOR UPDATE
     """, (hashed, account))
     require(invitation and _official_record(invitation["record_id"]), 422)
-    claim = _pending_claim(account, invitation["record_id"])
+    claim = _pending_claim(account, invitation["record_id"], match_basis="invitation", match_count=1)
     execute("UPDATE faheem_mvp.record_claim_invitations SET consumed_at=now() WHERE digest=%s", (hashed,))
     return claim
 
 
-def _pending_claim(account, record):
-    claim = insert("record_claims", {"id": uuid4(), "account_id": account, "record_id": record},
-                   ignore=True, returning="id")
+def _pending_claim(account, record, *, match_basis="invitation", match_count=1):
+    claim = insert("record_claims", {
+        "id": uuid4(), "account_id": account, "record_id": record,
+        "match_basis": match_basis, "match_count": max(1, int(match_count)),
+    }, ignore=True, returning="id")
     require(claim, 409, "CLAIM_ALREADY_PENDING")
     return claim
 
 
 def _candidate_search_allowed(account):
-    require(config("academic_claims") and config("claim_candidate_approval"), 503)
+    require(claim_candidate_mode(), 503)
     require(not one("""
         SELECT 1 FROM faheem_mvp.academic_account_links l JOIN faheem_mvp.academic_records r ON r.id=l.academic_record_id
         WHERE l.account_id=%s AND l.ended_at IS NULL AND r.provenance='faculty'
     """, (account,)), 409)
 
 
+def candidate_limit():
+    return max(1, min(50, config("claim_candidate_limit")))
+
+
+class CandidateList(list):
+    def __init__(self, items=(), *, limit=15, truncated=False):
+        super().__init__(items)
+        self.limit = limit
+        self.truncated = truncated
+
+
 def _search_candidate_rows(display_name, year, university_id=None):
+    university_id = _normalize_university_id(university_id)
+    if claim_candidate_mode() == "exact_id_only":
+        require(university_id is not None, 422, "UNIVERSITY_ID_REQUIRED")
     name = arabic_key(display_name)
     words = name.split()
     require(2 <= len(words) <= 10 and all(
         all(unicodedata.category(char)[0] in {"L", "M"} or char.isdigit() for char in word) for word in words
     ), 422)
     prefix = like_pattern(" ".join(words[:3])) + " %" if len(words) >= 3 else ""
-    limit = max(1, min(50, config("claim_candidate_limit")))
-    return query("""
-        SELECT r.id,r.official_name,y.label AS academic_year,d.name AS department
+    full_prefix = like_pattern(name) + " %" if len(words) >= 4 else ""
+    first_last_exact = f"{words[0]} {words[-1]}" if university_id is not None else ""
+    first_last_like = f"{like_pattern(words[0])} % {like_pattern(words[-1])}" if university_id is not None else ""
+    limit = candidate_limit()
+    rows = query("""
+        SELECT r.id,r.official_name,y.label AS academic_year,d.name AS department,
+               (r.normalized_name=%s) AS exact_name
         FROM faheem_mvp.academic_records r JOIN faheem_mvp.yearly_exam_identities i ON i.academic_record_id=r.id
         JOIN faheem_mvp.academic_years y ON y.id=i.academic_year_id
         LEFT JOIN faheem_mvp.departments d ON d.code=r.department_code
         WHERE r.provenance='faculty' AND r.replaced_by IS NULL AND y.start_year=%s
-          AND (r.normalized_name=%s OR (%s::text IS NULL AND r.normalized_name LIKE %s))
-          AND (%s::text IS NULL OR r.university_id=%s)
-        ORDER BY (r.normalized_name=%s) DESC,r.normalized_name,r.id LIMIT %s
-    """, (year, name, university_id, prefix, university_id, university_id, name, limit))
+          AND (
+              r.normalized_name=%s
+              OR (%s<>'' AND r.normalized_name LIKE %s)
+              OR (%s<>'' AND (r.normalized_name=%s OR r.normalized_name LIKE %s))
+          )
+          AND (%s::text IS NULL OR lower(r.university_id)=lower(%s))
+        ORDER BY CASE
+            WHEN r.normalized_name=%s THEN 0
+            WHEN (%s<>'' AND r.normalized_name LIKE %s) THEN 1
+            WHEN (%s<>'' AND r.normalized_name LIKE %s) THEN 2
+            ELSE 3
+        END,r.normalized_name,r.id LIMIT %s
+    """, (name, year, name, prefix, prefix, first_last_like, first_last_exact, first_last_like,
+          university_id, university_id, name, full_prefix, full_prefix, prefix, prefix, limit + 1))
+    return rows[:limit], len(rows) > limit
 
 
-def _store_candidates(rows, *, account_id=None, challenge_digest=None, expires=None):
+def _store_candidates(rows, *, account_id=None, challenge_digest=None, expires=None, university_id=None,
+                      truncated=False, limit=15):
     expires = expires or (now() + timedelta(minutes=10))
-    results = []
+    results = CandidateList(limit=limit, truncated=truncated)
+    match_count = (len(rows) + (1 if truncated else 0)) if rows else 0
     for row in rows:
+        exact_name = bool(row.pop("exact_name", False))
+        if university_id:
+            basis = "exact_id_and_name" if exact_name else "exact_id"
+        else:
+            basis = "exact_name" if exact_name else "prefix_name"
         token = secrets.token_hex(32)
         insert("claim_candidates", {
             "digest": digest(token),
             "account_id": account_id,
             "challenge_digest": challenge_digest,
             "record_id": row.pop("id"),
+            "match_basis": basis,
+            "match_count": match_count,
             "expires_at": expires,
         })
         results.append({**row, "candidate": token})
@@ -638,16 +771,20 @@ def _store_candidates(rows, *, account_id=None, challenge_digest=None, expires=N
 def claim_candidates(account, year, university_id=None):
     _candidate_search_allowed(account)
     rate_limit(f"claim-candidates:{account}", 5)
-    rows = _search_candidate_rows(profile(account)["display_name"], year, university_id)
+    university_id = _normalize_university_id(university_id)
+    rows, truncated = _search_candidate_rows(profile(account)["display_name"], year, university_id)
     with transaction.atomic():
-        results = _store_candidates(rows, account_id=account)
+        results = _store_candidates(
+            rows, account_id=account, university_id=university_id,
+            truncated=truncated, limit=candidate_limit(),
+        )
         audit("academic_candidates_previewed", account, year, "exact-id" if university_id else "name")
     return results
 
 
 def preactivation_candidates(token, name, year, university_id=None, *, phone=None, proof=None,
                              verifier=None, telegram_onboarding=False):
-    require(config("academic_claims") and config("claim_candidate_approval"), 503)
+    require(claim_candidate_mode(), 503)
     require(TOKEN.fullmatch(token), 422)
     require(len(name) <= 150 and 2 <= len(re.split("[ -]", name)) <= 10 and all(
         word and all(unicodedata.category(char)[0] in {"L", "M"} for char in word) for word in re.split("[ -]", name)
@@ -671,10 +808,14 @@ def preactivation_candidates(token, name, year, university_id=None, *, phone=Non
         """, (token_digest, phone))
         require(challenge_row, 422)
     rate_limit(f"preactivation-candidates:{token_digest}", 5)
-    rows = _search_candidate_rows(name, year, university_id)
+    university_id = _normalize_university_id(university_id)
+    rows, truncated = _search_candidate_rows(name, year, university_id)
     expires = min(challenge_row["expires_at"], now() + timedelta(minutes=10))
     with transaction.atomic():
-        results = _store_candidates(rows, challenge_digest=token_digest, expires=expires)
+        results = _store_candidates(
+            rows, challenge_digest=token_digest, expires=expires, university_id=university_id,
+            truncated=truncated, limit=candidate_limit(),
+        )
         audit("preactivation_candidates_previewed", None, year, "exact-id" if university_id else "name")
     return results
 
@@ -686,14 +827,38 @@ def select_candidate(account, token):
     _candidate_search_allowed(account)
     hashed = digest(token)
     row = one("""
-        SELECT record_id FROM faheem_mvp.claim_candidates WHERE digest=%s AND account_id=%s
+        SELECT record_id,match_basis,match_count FROM faheem_mvp.claim_candidates WHERE digest=%s AND account_id=%s
         AND expires_at>now() AND consumed_at IS NULL FOR UPDATE
     """, (hashed, account))
     require(row and _official_record(row["record_id"]), 422)
-    claim = _pending_claim(account, row["record_id"])
+    claim = _pending_claim(account, row["record_id"], match_basis=row["match_basis"], match_count=row["match_count"])
     execute("UPDATE faheem_mvp.claim_candidates SET consumed_at=now() WHERE digest=%s", (hashed,))
     audit("academic_candidate_claim_requested", account, claim)
     return claim
+
+
+def claim_status(account):
+    """Return safe non-PII status for an account's academic link and active pending claim."""
+    require(config("academic_claims"), 503)
+    link = one("""
+        SELECT r.provenance,r.official_name,d.name AS department
+        FROM faheem_mvp.academic_account_links l
+        JOIN faheem_mvp.academic_records r ON r.id=l.academic_record_id
+        LEFT JOIN faheem_mvp.departments d ON d.code=r.department_code
+        WHERE l.account_id=%s AND l.ended_at IS NULL
+    """, (account,))
+    pending = one("""
+        SELECT id,state,match_basis,match_count,created_at
+        FROM faheem_mvp.record_claims WHERE account_id=%s AND state='pending'
+    """, (account,))
+    mode = claim_candidate_mode() or "disabled"
+    return {
+        "candidate_mode": mode,
+        "exact_id_required": mode == "exact_id_only",
+        "linked_provenance": link["provenance"] if link else None,
+        "linked_record": {"official_name": link["official_name"], "department": link["department"]} if link else None,
+        "pending_claim": pending,
+    }
 
 
 @transaction.atomic
@@ -721,6 +886,7 @@ def _replace_active_link(actor, account, record, evidence):
 @transaction.atomic
 def approve_claim(claim_id, actor, evidence):
     require(config("academic_claims"), 503)
+    require(isinstance(evidence, str) and EVIDENCE.fullmatch(evidence), 422)
     claim = one("SELECT * FROM faheem_mvp.record_claims WHERE id=%s AND state='pending' FOR UPDATE", (claim_id,))
     require(claim and _official_record(claim["record_id"], lock=True), 409)
     account, record = claim["account_id"], claim["record_id"]
@@ -753,3 +919,110 @@ def relink_account(actor, account, record, evidence):
     execute("UPDATE faheem_mvp.record_claims SET state='rejected' WHERE account_id=%s AND state='pending'", (account,))
     if not prior:
         audit("academic_link_assigned", actor, f"{account}:{record}", evidence)
+
+
+def review_claim(actor, claim_id):
+    """Return a phone-free U05 dossier for supervised Admin review of a record claim."""
+    claim = one("""
+        SELECT c.id,c.account_id,c.record_id,c.state,c.created_at,c.match_basis,c.match_count,
+               a.display_name,
+               cur_r.id AS current_record_id,cur_r.provenance AS current_provenance,cur_r.official_name AS current_official_name,
+               target.official_name AS target_official_name,target.university_id AS target_university_id,
+               d.name AS target_department,
+               (SELECT count(*) FROM faheem_mvp.academic_account_links l2
+                WHERE l2.academic_record_id=target.id AND l2.ended_at IS NULL) AS active_linked_accounts,
+               (SELECT count(*) FROM faheem_mvp.academic_records r2
+                WHERE r2.provenance='faculty' AND r2.replaced_by IS NULL AND r2.normalized_name=target.normalized_name) AS same_name_official_count
+        FROM faheem_mvp.record_claims c
+        JOIN faheem_mvp.student_accounts a ON a.id=c.account_id
+        JOIN faheem_mvp.academic_records target ON target.id=c.record_id
+        LEFT JOIN faheem_mvp.departments d ON d.code=target.department_code
+        LEFT JOIN faheem_mvp.academic_account_links cur_l ON cur_l.account_id=c.account_id AND cur_l.ended_at IS NULL
+        LEFT JOIN faheem_mvp.academic_records cur_r ON cur_r.id=cur_l.academic_record_id
+        WHERE c.id=%s
+    """, (claim_id,))
+    require(claim, 404)
+    identities = query("""
+        SELECT y.label AS academic_year,i.exam_number
+        FROM faheem_mvp.yearly_exam_identities i
+        JOIN faheem_mvp.academic_years y ON y.id=i.academic_year_id
+        WHERE i.academic_record_id=%s ORDER BY y.start_year DESC,i.exam_number
+    """, (claim["record_id"],))
+    audit("academic_claim_reviewed", actor, claim_id)
+    return {
+        "id": claim["id"],
+        "state": claim["state"],
+        "created_at": claim["created_at"],
+        "match_basis": claim["match_basis"],
+        "match_count": claim["match_count"],
+        "ambiguous_match": claim["match_count"] > 1 or claim["same_name_official_count"] > 1,
+        "account": {
+            "id": claim["account_id"],
+            "display_name": claim["display_name"],
+            "current_link": {
+                "record_id": claim["current_record_id"],
+                "provenance": claim["current_provenance"],
+                "official_name": claim["current_official_name"],
+            } if claim["current_record_id"] is not None else None,
+        },
+        "target_record": {
+            "id": claim["record_id"],
+            "official_name": claim["target_official_name"],
+            "university_id": claim["target_university_id"],
+            "department": claim["target_department"],
+            "active_linked_accounts": claim["active_linked_accounts"],
+            "same_name_official_count": claim["same_name_official_count"],
+            "yearly_exam_identities": identities,
+        },
+    }
+
+
+def provisional_queue(after=0, limit=16):
+    """Return a redacted paginated queue of active user-submitted provisional records."""
+    return query("""
+        SELECT l.account_id,r.id AS record_id,r.created_at,
+               (SELECT c.id FROM faheem_mvp.record_claims c WHERE c.account_id=l.account_id AND c.state='pending' LIMIT 1) AS pending_claim,
+               (SELECT count(*) FROM faheem_mvp.academic_records f
+                WHERE f.provenance='faculty' AND f.replaced_by IS NULL AND f.normalized_name=r.normalized_name) AS matching_faculty_count
+        FROM faheem_mvp.academic_account_links l
+        JOIN faheem_mvp.academic_records r ON r.id=l.academic_record_id
+        WHERE l.ended_at IS NULL AND r.provenance='user_submitted' AND r.replaced_by IS NULL AND r.id>%s
+        ORDER BY r.id LIMIT %s
+    """, (after, limit))
+
+
+def review_provisional(actor, account_id):
+    """Inspect a student's active provisional record and candidate official faculty matches without PII."""
+    row = one("""
+        SELECT l.account_id,a.display_name,r.id AS provisional_record_id,r.official_name,r.normalized_name,r.created_at,
+               (SELECT c.id FROM faheem_mvp.record_claims c WHERE c.account_id=l.account_id AND c.state='pending' LIMIT 1) AS pending_claim
+        FROM faheem_mvp.academic_account_links l
+        JOIN faheem_mvp.student_accounts a ON a.id=l.account_id
+        JOIN faheem_mvp.academic_records r ON r.id=l.academic_record_id
+        WHERE l.account_id=%s AND l.ended_at IS NULL AND r.provenance='user_submitted' AND r.replaced_by IS NULL
+    """, (account_id,))
+    require(row, 404)
+    words = row["normalized_name"].split()
+    prefix = like_pattern(" ".join(words[:3])) + " %" if len(words) >= 3 else ""
+    matches = query("""
+        SELECT r.id AS record_id,r.official_name,r.university_id,d.name AS department,
+               max(y.label) AS latest_academic_year
+        FROM faheem_mvp.academic_records r
+        LEFT JOIN faheem_mvp.departments d ON d.code=r.department_code
+        LEFT JOIN faheem_mvp.yearly_exam_identities i ON i.academic_record_id=r.id
+        LEFT JOIN faheem_mvp.academic_years y ON y.id=i.academic_year_id
+        WHERE r.provenance='faculty' AND r.replaced_by IS NULL
+          AND (r.normalized_name=%s OR (%s<>'' AND r.normalized_name LIKE %s))
+        GROUP BY r.id,r.official_name,r.university_id,d.name,r.normalized_name
+        ORDER BY (r.normalized_name=%s) DESC,r.normalized_name,r.id LIMIT 15
+    """, (row["normalized_name"], prefix, prefix, row["normalized_name"]))
+    audit("provisional_record_reviewed", actor, account_id)
+    return {
+        "account_id": row["account_id"],
+        "display_name": row["display_name"],
+        "provisional_record_id": row["provisional_record_id"],
+        "official_name": row["official_name"],
+        "created_at": row["created_at"],
+        "pending_claim": row["pending_claim"],
+        "matching_faculty_candidates": matches,
+    }

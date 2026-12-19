@@ -1,0 +1,48 @@
+services:
+  phone-verifier:
+    build:
+      context: ../services
+      dockerfile: phone_verifier/Dockerfile
+    environment:
+      FAHEEM_PHONE_VERIFIER_TOKEN: ${FAHEEM_PHONE_VERIFIER_TOKEN:?set FAHEEM_PHONE_VERIFIER_TOKEN}
+      FAHEEM_PHONE_VERIFIER_MODE: ${FAHEEM_PHONE_VERIFIER_MODE:-reverse_sms}
+      FAHEEM_INBOUND_SMS_TOKEN: ${FAHEEM_INBOUND_SMS_TOKEN:-}
+      FAHEEM_SMS_GATEWAY_URL: ${FAHEEM_SMS_GATEWAY_URL:-}
+      FAHEEM_SMS_GATEWAY_TOKEN: ${FAHEEM_SMS_GATEWAY_TOKEN:-}
+      FAHEEM_UPSTREAM_VERIFIER_URL: ${FAHEEM_UPSTREAM_VERIFIER_URL:-}
+      FAHEEM_UPSTREAM_VERIFIER_TOKEN: ${FAHEEM_UPSTREAM_VERIFIER_TOKEN:-}
+      FAHEEM_VERIFIER_TLS_CERT: /run/faheem-verifier-tls/fullchain.pem
+      FAHEEM_VERIFIER_TLS_KEY: /run/faheem-verifier-tls/privkey.pem
+    volumes:
+      - type: bind
+        source: ${FAHEEM_VERIFIER_TLS_DIR:?set FAHEEM_VERIFIER_TLS_DIR to the verifier TLS certificate directory}
+        target: /run/faheem-verifier-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [services, phone-egress]
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 16
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+
+  web:
+    networks: [data, public, services]
+    environment:
+      FAHEEM_PHONE_VERIFIER_URL: https://phone-verifier:8443
+      FAHEEM_PHONE_VERIFIER_TOKEN: ${FAHEEM_PHONE_VERIFIER_TOKEN:?set FAHEEM_PHONE_VERIFIER_TOKEN}
+      FAHEEM_PHONE_VERIFIER_APPROVAL: ${FAHEEM_PHONE_VERIFIER_APPROVAL:?set FAHEEM_PHONE_VERIFIER_APPROVAL}
+      SSL_CERT_FILE: ${FAHEEM_VERIFIER_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
+
+  scheduler:
+    environment:
+      FAHEEM_PHONE_VERIFIER_URL: https://phone-verifier:8443
+      FAHEEM_PHONE_VERIFIER_TOKEN: ${FAHEEM_PHONE_VERIFIER_TOKEN:?set FAHEEM_PHONE_VERIFIER_TOKEN}
+      FAHEEM_PHONE_VERIFIER_APPROVAL: ${FAHEEM_PHONE_VERIFIER_APPROVAL:?set FAHEEM_PHONE_VERIFIER_APPROVAL}
+      SSL_CERT_FILE: ${FAHEEM_VERIFIER_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
+
+networks:
+  phone-egress: {}

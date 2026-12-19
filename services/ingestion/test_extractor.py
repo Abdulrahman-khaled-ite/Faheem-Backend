@@ -221,6 +221,39 @@ class DigitalMarksTests(unittest.TestCase):
             else:
                 os.environ["FAHEEM_INGESTION_TOKEN"] = previous_token
 
+    def test_u09_blocks_unapproved_ocr_multi_scope_empty_body_and_unapproved_components(self):
+        data = sample()
+        manifest = {"pdf_digest": hashlib.sha256(data).hexdigest()}
+        with self.assertRaisesRegex(ValueError, "UNSUPPORTED_CORPUS_MODE"):
+            extract(manifest, {**PROFILE, "ocr": True}, data)
+        with self.assertRaisesRegex(ValueError, "UNSUPPORTED_CORPUS_MODE"):
+            extract(manifest, {**PROFILE, "multi_scope": True}, data)
+
+        with_comp = deepcopy(PROFILE)
+        with_comp["columns"]["written"] = [375, 445]
+        with_comp["allowed_components"] = ["lab"]
+        with self.assertRaisesRegex(ValueError, "UNAPPROVED_COMPONENT_COLUMN"):
+            extract(manifest, with_comp, data)
+
+        with_comp["allowed_components"] = ["written"]
+        comp_ok = extract(manifest, with_comp, data)
+        self.assertTrue(comp_ok["context_verified"])
+        self.assertEqual([{"written": 99}, {"written": 99}], [row["components"] for row in comp_ok["rows"]])
+
+        # PDF with valid digital context headers but 0 words inside body must stay blocked (never accepted with 0 rows).
+        with pymupdf.open() as document:
+            page = document.new_page(width=550, height=300)
+            for point, text in [
+                ((20, 20), "Course CS01"), ((20, 40), "2025-2026"),
+                ((20, 60), "Session 1"), ((300, 80), "Official final"),
+            ]:
+                page.insert_text(point, text, fontsize=10)
+            headers_only = document.tobytes()
+        blocked = extract({"pdf_digest": hashlib.sha256(headers_only).hexdigest()}, PROFILE, headers_only)
+        self.assertFalse(blocked["context_verified"])
+        self.assertEqual([], blocked["rows"])
+        self.assertEqual("NO_ROWS_EXTRACTED", blocked["document_summary"]["failure_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

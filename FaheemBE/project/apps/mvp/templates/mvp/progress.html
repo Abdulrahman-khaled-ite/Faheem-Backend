@@ -3,10 +3,34 @@
     <section aria-labelledby="progress-title">
         <h2 id="progress-title">تطوّر نتائج المقررات</h2>
         <p>متوسط أحدث علامة رقمية لكل مقرر في كل عام أكاديمي.</p>
+        {% with chart=progress|progress_chart %}
+            {% if chart %}
+                <svg xmlns="http://www.w3.org/2000/svg" class="progress-chart" viewBox="0 0 640 220" role="img" aria-labelledby="progress-title">
+                    <title>مخطط تطور المعدلات الأكاديمية</title>
+                    <line x1="48" y1="{{ chart.top }}" x2="616" y2="{{ chart.top }}" stroke="#d7e1e0" stroke-width="1" stroke-dasharray="4 4"/>
+                    <line x1="48" y1="{{ chart.mid_y }}" x2="616" y2="{{ chart.mid_y }}" stroke="#d7e1e0" stroke-width="1" stroke-dasharray="4 4"/>
+                    <line x1="48" y1="{{ chart.bottom }}" x2="616" y2="{{ chart.bottom }}" stroke="#afbebd" stroke-width="1.5"/>
+                    <text x="10" y="{{ chart.top|add:4 }}" font-size="11" fill="#405354" direction="ltr" style="direction: ltr; unicode-bidi: isolate;">100%</text>
+                    <text x="14" y="{{ chart.mid_y|add:4 }}" font-size="11" fill="#405354" direction="ltr" style="direction: ltr; unicode-bidi: isolate;">50%</text>
+                    <text x="20" y="{{ chart.bottom|add:4 }}" font-size="11" fill="#405354" direction="ltr" style="direction: ltr; unicode-bidi: isolate;">0%</text>
+                    {% for pt in chart.points %}
+                        <rect x="{{ pt.bar_x }}" y="{{ pt.bar_y }}" width="{{ pt.bar_w }}" height="{{ pt.bar_h }}" rx="3" fill="#b7d2cf"/>
+                    {% endfor %}
+                    {% if chart.polyline %}
+                        <polyline fill="none" stroke="#20605c" stroke-width="2.5" points="{{ chart.polyline }}"/>
+                    {% endif %}
+                    {% for pt in chart.points %}
+                        <circle cx="{{ pt.cx }}" cy="{{ pt.cy }}" r="4.5" fill="#20605c" stroke="#ffffff" stroke-width="1.5"/>
+                        <text x="{{ pt.cx }}" y="{{ pt.value_y }}" text-anchor="middle" font-size="11" font-weight="600" fill="#162737" direction="ltr" style="direction: ltr; unicode-bidi: isolate;">{{ pt.pct_label }}</text>
+                        <text x="{{ pt.cx }}" y="198" text-anchor="middle" font-size="11" fill="#405354" direction="ltr" style="direction: ltr; unicode-bidi: isolate;">{{ pt.year }}</text>
+                    {% endfor %}
+                </svg>
+            {% endif %}
+        {% endwith %}
         <ul class="progress">
             {% for point in progress %}
                 <li>
-                    <bdi>{{ point.year }}</bdi> · <strong><bdi>{{ point.mean|percentage }}</bdi></strong>
+                    <bdi>{{ point.year }}</bdi> · <strong><bdi>{{ point.mean|percentage }}</bdi></strong>{% if point.delta != None %} · <small>(<bdi>{{ point.delta|delta_percentage }}</bdi>)</small>{% endif %}
                     <div class="progress-track" aria-hidden="true">
                         <div class="progress-mark" style="width: {{ point.mean|floatformat:'2u' }}%"></div>
                     </div>
@@ -16,10 +40,10 @@
         </ul>
         <table class="visually-hidden">
             <caption>ملخص تطور المعدلات والمقررات</caption>
-            <thead><tr><th scope="col">العام</th><th scope="col">المعدل</th><th scope="col">الأدنى</th><th scope="col">الأعلى</th><th scope="col">المقررات</th></tr></thead>
+            <thead><tr><th scope="col">العام</th><th scope="col">المعدل</th><th scope="col">التغيّر</th><th scope="col">الأدنى</th><th scope="col">الأعلى</th><th scope="col">المقررات</th><th scope="col">ناجح</th><th scope="col">محمول</th></tr></thead>
             <tbody>
                 {% for point in progress %}
-                    <tr><td>{{ point.year }}</td><td>{{ point.mean|percentage }}</td><td>{{ point.lowest }}</td><td>{{ point.highest }}</td><td>{{ point.courses }}</td></tr>
+                    <tr><td>{{ point.year }}</td><td>{{ point.mean|percentage }}</td><td>{{ point.delta|delta_percentage|default:"—" }}</td><td>{{ point.lowest }}</td><td>{{ point.highest }}</td><td>{{ point.courses }}</td><td>{{ point.passed_courses|default_if_none:"—" }}</td><td>{{ point.carried_courses|default_if_none:"—" }}</td></tr>
                 {% endfor %}
             </tbody>
         </table>

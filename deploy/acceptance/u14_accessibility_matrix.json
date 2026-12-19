@@ -1,0 +1,33 @@
+{
+  "gate": "U14",
+  "locale": "ar-SY",
+  "direction": "rtl",
+  "viewports_px": [320, 360, 768, 1280],
+  "wcag_tags": ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"],
+  "browsers": [
+    {"engine": "chromium", "channel": "desktop", "widths": [1280], "automated_runner": "deploy/acceptance/portal_accessibility.cjs"},
+    {"engine": "chromium", "channel": "mobile", "widths": [320, 360, 768], "automated_runner": "deploy/acceptance/portal_accessibility.cjs"},
+    {"engine": "gecko", "channel": "firefox-desktop", "widths": [1280], "manual_required": true}
+  ],
+  "assistive_technologies": [
+    {"tool": "NVDA", "language": "ar-SY", "scope": ["landmarks", "skip-link", "mark-links", "progress-table", "rankings", "forms"]},
+    {"tool": "VoiceOver", "language": "ar-SY", "scope": ["rtl-reading-order", "bdi-numbers", "report-html", "mobile-360"]}
+  ],
+  "routes": [
+    "/", "/record-search", "/library", "/library/software",
+    "/rankings", "/rankings?scope=study_year&study_year=1", "/rankings?scope=course",
+    "/report", "/account/recovery", "/account/telegram/register",
+    "/account/register", "/contributions", "/study-tips"
+  ],
+  "pdf_checks": {
+    "fixture": "deploy/acceptance/rtl_report_fixture.py",
+    "assertions": [
+      "embedded_arabic_fonts",
+      "arabic_ligatures",
+      "rtl_table_order",
+      "bdi_numeric_isolation",
+      "searchable_text_layer",
+      "page_break_integrity"
+    ]
+  }
+}

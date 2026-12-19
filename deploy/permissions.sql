@@ -12,6 +12,7 @@ GRANT INSERT, DELETE ON telegram_bindings TO faheem_web;
 GRANT SELECT (id,account_id,course_id,title,category,state,created_at,material_id) ON contributions TO faheem_web;
 GRANT SELECT, INSERT, UPDATE ON student_accounts, academic_account_links, record_claim_invitations,
     record_claims, claim_candidates, guide_requests, study_tips TO faheem_web;
+GRANT SELECT (id, revision_id, provider_id, revoked_at) ON managed_copies TO faheem_web;
 GRANT SELECT, INSERT ON student_reports, material_reports TO faheem_web;
 GRANT INSERT ON security_audit, outbox_events, telegram_updates TO faheem_web;
 GRANT INSERT ON password_reset_requests TO faheem_web;

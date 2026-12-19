@@ -30,8 +30,17 @@ def require(condition, status, code=None):
         raise Rejected(status, code)
 
 
+_DISABLED_POLICY_VALUES = {"", "0", "false", "off", "no", "none", "disabled", "denied"}
+
+
 def config(name):
     return settings.MVP_CONFIG[name]
+
+
+def is_policy_approved(value):
+    if not isinstance(value, str):
+        return bool(value)
+    return value.strip().lower() not in _DISABLED_POLICY_VALUES
 
 
 def encoded(value):

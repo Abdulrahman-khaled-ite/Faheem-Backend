@@ -238,6 +238,42 @@ class GoogleDrive:
         actual = metadata.get("sha256Checksum") or digest(self.bytes(file_id, managed=True))
         return isinstance(actual, str) and hmac.compare_digest(expected_digest, actual)
 
+    def list_managed_files(self, folder_id):
+        """List non-trashed files inside an approved Managed Drive folder safely across up to 20 pages."""
+        if not _ID.fullmatch(str(folder_id or "")):
+            raise DriveError("MANAGED_FOLDER_UNCONFIGURED")
+        params = {
+            "q": f"'{folder_id}' in parents and trashed = false",
+            "fields": "nextPageToken,files(id,name,mimeType,appProperties,parents,driveId)",
+            "pageSize": 100,
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        collected = []
+        seen = set()
+        for _ in range(20):
+            reply = self._request("GET", f"{_API}/files", True, params=dict(params))
+            if not reply.is_success:
+                raise DriveError("MANAGED_LOOKUP_UNAVAILABLE_OR_AMBIGUOUS")
+            try:
+                data = reply.json()
+            except ValueError:
+                raise DriveError("MANAGED_LOOKUP_UNAVAILABLE_OR_AMBIGUOUS") from None
+            files = data.get("files") if isinstance(data, dict) else None
+            if not isinstance(files, list):
+                raise DriveError("MANAGED_LOOKUP_UNAVAILABLE_OR_AMBIGUOUS")
+            for item in files:
+                if isinstance(item, dict) and isinstance(item.get("id"), str):
+                    collected.append(item)
+            token = data.get("nextPageToken")
+            if token is None:
+                return {"files": collected}
+            if not isinstance(token, str) or not token or token in seen:
+                raise DriveError("MANAGED_LOOKUP_UNAVAILABLE_OR_AMBIGUOUS")
+            seen.add(token)
+            params["pageToken"] = token
+        raise DriveError("MANAGED_LOOKUP_UNAVAILABLE_OR_AMBIGUOUS")
+
     def _verified_permissions(self, file_id):
         acl = config("managed_drive_acl")
         if not acl:
@@ -281,23 +317,40 @@ class GoogleDrive:
             "q": f"'{folder}' in parents and trashed = false and appProperties has {{ key='snapshot' and value='{reference}' }}",
             "fields": "files(id),nextPageToken", "supportsAllDrives": "true", "includeItemsFromAllDrives": "true",
         })
-        if not existing.is_success or existing.json().get("nextPageToken") or len(existing.json().get("files", [])) > 1:
+        try:
+            existing_data = existing.json() if existing.is_success else None
+        except ValueError:
+            existing_data = None
+        if (not isinstance(existing_data, dict) or existing_data.get("nextPageToken")
+                or not isinstance(existing_data.get("files"), list) or len(existing_data["files"]) > 1):
             raise DriveError("MANAGED_LOOKUP_UNAVAILABLE_OR_AMBIGUOUS")
-        files = existing.json().get("files", [])
-        file_id = files[0]["id"] if files else None
-        if not file_id:
-            boundary = "faheem_" + uuid4().hex
-            metadata = json.dumps({"name": reference + ".pdf", "parents": [folder],
-                                   "appProperties": {"snapshot": reference}}).encode()
-            body = (f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode()
-                    + metadata + f"\r\n--{boundary}\r\nContent-Type: application/pdf\r\n\r\n".encode()
-                    + pdf + f"\r\n--{boundary}--\r\n".encode())
-            uploaded = self._request("POST", "https://www.googleapis.com/upload/drive/v3/files", True,
-                                     headers={"Content-Type": f"multipart/related; boundary={boundary}"},
-                                     params={"uploadType": "multipart", "supportsAllDrives": "true", "fields": "id"},
-                                     content=body)
-            file_id = uploaded.json().get("id") if uploaded.is_success else None
-        if not isinstance(file_id, str) or not self.verified_copy(file_id, digest(pdf), len(pdf), year=year):
+        files = existing_data["files"]
+        file_id = files[0].get("id") if files and isinstance(files[0], dict) else None
+        expected_digest = digest(pdf)
+        if isinstance(file_id, str):
+            if self.verified_copy(file_id, expected_digest, len(pdf), year=year):
+                return file_id
+            if not self.delete_managed(file_id):
+                raise DriveError("MANAGED_COPY_UNVERIFIED")
+            file_id = None
+        upload_boundary = "faheem_" + uuid4().hex
+        metadata = json.dumps({"name": reference + ".pdf", "parents": [folder],
+                               "appProperties": {"snapshot": reference}}).encode()
+        body = (f"--{upload_boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode()
+                + metadata + f"\r\n--{upload_boundary}\r\nContent-Type: application/pdf\r\n\r\n".encode()
+                + pdf + f"\r\n--{upload_boundary}--\r\n".encode())
+        uploaded = self._request("POST", "https://www.googleapis.com/upload/drive/v3/files", True,
+                                 headers={"Content-Type": f"multipart/related; boundary={upload_boundary}"},
+                                 params={"uploadType": "multipart", "supportsAllDrives": "true", "fields": "id"},
+                                 content=body)
+        if uploaded.status_code == 429 or uploaded.status_code >= 500:
+            raise DriveError("MANAGED_UPLOAD_RETRY")
+        try:
+            upload_data = uploaded.json() if uploaded.is_success else None
+        except ValueError:
+            upload_data = None
+        file_id = upload_data.get("id") if isinstance(upload_data, dict) else None
+        if not isinstance(file_id, str) or not self.verified_copy(file_id, expected_digest, len(pdf), year=year):
             raise DriveError("MANAGED_COPY_UNVERIFIED")
         return file_id
 
@@ -388,12 +441,18 @@ def _observe(drive, root, run, folder, item, path):
     prior = one("""
         SELECT * FROM faheem_mvp.source_metadata_observations WHERE file_id=%s ORDER BY provider_version DESC LIMIT 1
     """, (existing["id"],)) if existing else None
-    version = int(item.get("version", 0))
+    try:
+        version = int(item.get("version", 0))
+    except (TypeError, ValueError):
+        raise DriveError("DRIVE_METADATA_INCOMPLETE") from None
     if version < 1 or not item.get("createdTime") or not item.get("modifiedTime"):
         raise DriveError("DRIVE_METADATA_INCOMPLETE")
     if prior and version < prior["provider_version"]:
         return
-    size = int(item.get("size", 0))
+    try:
+        size = int(item.get("size", 0))
+    except (TypeError, ValueError):
+        raise DriveError("DRIVE_METADATA_INCOMPLETE") from None
     body = None
     reused_revision = None
     retry = False
@@ -518,8 +577,7 @@ def active_scan(root_id):
     return one("SELECT * FROM faheem_mvp.drive_scan_runs WHERE root_id=%s AND state='running'", (root_id,))
 
 
-@transaction.atomic
-def register_root(payload):
+def _insert_or_match_root(payload, *, allow_existing=False):
     from django.utils.timezone import now
 
     from .identity import EVIDENCE, audit
@@ -542,6 +600,7 @@ def register_root(payload):
             SELECT 1 FROM faheem_mvp.parser_profile_scopes p JOIN faheem_mvp.publication_scopes s ON s.id=p.scope_id
             WHERE p.scope_id=%s AND p.profile_id=%s AND s.academic_year_id=%s
         """, (scope, profile, calendar["id"])), 422, "PARSER_PROFILE_UNAPPROVED")
+        kind = "marks"
     else:
         course, category, rights = (payload.get(key) for key in ("course_id", "category", "rights_ref"))
         require(type(course) is int and isinstance(category, str) and category in {"lecture", "slides", "exercise", "reference"}
@@ -549,16 +608,91 @@ def register_root(payload):
         require(one("SELECT 1 FROM faheem_mvp.course_offerings WHERE academic_year_id=%s AND course_id=%s",
                     (calendar["id"], course)), 422, "COURSE_OFFERING_UNAPPROVED")
         teaching = {"root_id": root, "course_id": course, "category": category, "rights_ref": rights}
-    require(insert("faculty_roots", {"id": root, "academic_year_id": calendar["id"], "scope_id": scope,
+        kind = "teaching"
+    inserted = insert("faculty_roots", {"id": root, "academic_year_id": calendar["id"], "scope_id": scope,
         "parser_profile_id": profile, "provider_drive_id": provider_drive, "evidence_ref": evidence,
-        "approved_at": now(), "active": False}, ignore=True), 409, "FACULTY_ROOT_ALREADY_REGISTERED")
+        "approved_at": now(), "active": False}, ignore=True, returning="id")
+    if not inserted:
+        require(allow_existing, 409, "FACULTY_ROOT_ALREADY_REGISTERED")
+        existing = one("""
+            SELECT academic_year_id,scope_id,parser_profile_id,provider_drive_id
+            FROM faheem_mvp.faculty_roots WHERE id=%s
+        """, (root,))
+        require(existing and (
+            existing["academic_year_id"], existing["scope_id"], existing["parser_profile_id"], existing["provider_drive_id"]
+        ) == (calendar["id"], scope, profile, provider_drive), 409, "FACULTY_ROOT_ALREADY_REGISTERED")
+        if teaching:
+            existing_teaching = one("SELECT course_id,category,rights_ref FROM faheem_mvp.teaching_roots WHERE root_id=%s", (root,))
+            require(existing_teaching and (
+                existing_teaching["course_id"], existing_teaching["category"], existing_teaching["rights_ref"]
+            ) == (teaching["course_id"], teaching["category"], teaching["rights_ref"]), 409, "FACULTY_ROOT_ALREADY_REGISTERED")
+        return "existing", kind
     if teaching:
         insert("teaching_roots", teaching)
     audit("faculty_root_registered", None, root, evidence)
+    return "new", kind
+
+
+@transaction.atomic
+def register_root(payload, *, dry_run=False):
+    status, kind = _insert_or_match_root(payload, allow_existing=False)
+    if dry_run:
+        transaction.set_rollback(True)
+    return {"dry_run": dry_run, "status": status, "kind": kind}
+
+
+@transaction.atomic
+def register_roots(payload, *, dry_run=False):
+    """Validate and register an approved batch manifest of Faculty marks and teaching Drive roots."""
+    require(isinstance(payload, dict) and isinstance(payload.get("roots"), list), 422, "INVALID_INPUT")
+    roots = payload["roots"]
+    require(1 <= len(roots) <= 200, 422, "INVALID_INPUT")
+    defaults = {key: payload[key] for key in ("evidence_ref", "provider_drive_id", "start_year", "rights_ref") if key in payload}
+    seen = set()
+    summary = {"dry_run": dry_run, "total": len(roots), "new_roots": 0, "existing_roots": 0,
+               "marks_roots": 0, "teaching_roots": 0}
+    for entry in roots:
+        require(isinstance(entry, dict), 422, "INVALID_INPUT")
+        item = {**defaults, **entry}
+        root_id = item.get("root_id")
+        require(isinstance(root_id, str) and root_id not in seen, 422, "INVALID_INPUT")
+        seen.add(root_id)
+        status, kind = _insert_or_match_root(item, allow_existing=True)
+        summary[f"{status}_roots"] += 1
+        summary[f"{kind}_roots"] += 1
+    if dry_run:
+        transaction.set_rollback(True)
+    return summary
 
 
 def _inside_drive(root, item):
     return not root["provider_drive_id"] or item.get("driveId") == root["provider_drive_id"]
+
+
+def _check_faculty_root_ancestry(drive, data, forbidden_ids):
+    seen = set()
+    current = data
+    for _ in range(40):
+        node_id = current.get("id")
+        if node_id in forbidden_ids:
+            raise DriveError("DRIVE_STORAGE_OVERLAP")
+        parents = current.get("parents", [])
+        if not isinstance(parents, list):
+            raise DriveError("FACULTY_ROOT_UNAVAILABLE")
+        if not parents:
+            return
+        if len(parents) != 1 or not isinstance(parents[0], str) or not _ID.fullmatch(parents[0]):
+            raise DriveError("FACULTY_ROOT_UNAVAILABLE")
+        parent_id = parents[0]
+        if parent_id in forbidden_ids:
+            raise DriveError("DRIVE_STORAGE_OVERLAP")
+        if parent_id in seen or parent_id == current.get("driveId"):
+            return
+        seen.add(parent_id)
+        parent = drive.metadata(parent_id, managed=False)
+        if parent is None:
+            return
+        current = parent
 
 
 def verify_drive_configuration(drive=None):
@@ -572,6 +706,11 @@ def verify_drive_configuration(drive=None):
     try:
         boundary = drive._managed_boundary()
         managed = boundary[0]
+        forbidden = _managed_folder_ids() | {managed["id"]}
+        managed_cred = drive.credentials.get("managed")
+        if managed_cred is not None and getattr(managed_cred, "service_account_email", None):
+            if managed_cred.service_account_email not in (config("managed_drive_acl") or ()):
+                raise DriveError("MANAGED_DESTINATION_ACL_UNVERIFIED")
         for root in roots:
             data = drive._folder_metadata(root["id"], managed=False)
             if not _inside_drive(root, data):
@@ -581,11 +720,9 @@ def verify_drive_configuration(drive=None):
                 raise DriveError("FACULTY_ROOT_UNAVAILABLE")
             if capabilities.get("canAddChildren") is True or capabilities.get("canEdit") is True:
                 raise DriveError("FACULTY_PROVIDER_ACCESS_NOT_READ_ONLY")
-            parents = data.get("parents", [])
-            if not isinstance(parents, list):
-                raise DriveError("FACULTY_ROOT_UNAVAILABLE")
-            if (data.get("driveId") and data["driveId"] == managed.get("driveId")) or managed["id"] in parents:
+            if data.get("driveId") and data["driveId"] == managed.get("driveId"):
                 raise DriveError("DRIVE_STORAGE_OVERLAP")
+            _check_faculty_root_ancestry(drive, data, forbidden)
             drive.children(root["id"], root["provider_drive_id"], None, page_size=1)
         drive._upload_folder(managed["id"], boundary)
         years = sorted({root["start_year"] for root in roots if root["scope_id"] is not None})

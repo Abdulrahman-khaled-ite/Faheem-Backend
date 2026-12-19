@@ -12,7 +12,7 @@ from django.db import close_old_connections, connection, connections
 from redis.exceptions import LockError, RedisError
 
 from ... import academic, admin_access, content, ingestion, operations, parser_scope, pilot, recovery, reference, reports, storage
-from ...drive import GoogleDrive, register_root, verify_drive_configuration
+from ...drive import GoogleDrive, register_root, register_roots, verify_drive_configuration
 from ...support import Rejected, config, digest, encoded, query, recovery_held
 from ...telegram import Telegram, accept_update, dispatch_updates
 
@@ -179,11 +179,11 @@ class Command(BaseCommand):
         admin = commands.add_parser("bootstrap-admin")
         admin.add_argument("telegram_id", type=int)
         admin.add_argument("evidence")
-        for action in ("reference-import", "roster-import", "enrollment-import"):
+        for action in ("reference-import", "roster-import", "enrollment-import", "register-root", "register-roots", "register-profile", "stage-policy"):
             import_parser = commands.add_parser(action)
             import_parser.add_argument("file", type=Path)
             import_parser.add_argument("--dry-run", action="store_true")
-        for action in ("stage-policy", "register-profile", "register-root", "pilot-verify"):
+        for action in ("pilot-verify", "verify-worked-cases"):
             commands.add_parser(action).add_argument("file", type=Path)
         checkpoint = commands.add_parser("checkpoint")
         checkpoint.add_argument("--verify", type=Path)
@@ -200,6 +200,10 @@ class Command(BaseCommand):
         if connection.vendor != "postgresql":
             raise CommandError("Faheem operations require PostgreSQL.")
         try:
+            if action == "reconcile-copies":
+                if not recovery_held():
+                    return encoded(storage.reconcile_copies())
+                return None
             if action in PERIODIC:
                 if not recovery_held():
                     PERIODIC[action]()
@@ -242,6 +246,12 @@ class Command(BaseCommand):
                         self.stdout.write(encoded(result))
                         raise CommandError("The published scope differs from expected pilot evidence.")
                     return encoded(result)
+                if action == "verify-worked-cases":
+                    result = academic.verify_worked_cases(payload)
+                    if not result["matched"]:
+                        self.stdout.write(encoded(result))
+                        raise CommandError("One or more worked academic policy cases failed verification.")
+                    return encoded(result)
                 if action == "reference-import":
                     fn = reference.preview_catalogue if options.get("dry_run") else reference.import_catalogue
                     return encoded(fn(payload, digest(raw)))
@@ -255,12 +265,15 @@ class Command(BaseCommand):
                         return encoded(reference.preview_enrollments(payload, digest(raw)))
                     return f"Updated enrollment records: {reference.import_enrollments(payload, digest(raw))}"
                 if action == "register-profile":
-                    parser_scope.register_profile(payload)
-                    return "Parser profile approved for the assessment scope."
+                    result = parser_scope.register_profile(payload, dry_run=bool(options.get("dry_run")))
+                    return encoded(result) if options.get("dry_run") else "Parser profile approved for the assessment scope."
                 if action == "register-root":
-                    register_root(payload)
-                    return "Faculty root registered. A publication administrator can enable it in Telegram."
-                return str(academic.stage_policy(payload))
+                    result = register_root(payload, dry_run=bool(options.get("dry_run")))
+                    return encoded(result) if options.get("dry_run") else "Faculty root registered. A publication administrator can enable it in Telegram."
+                if action == "register-roots":
+                    return encoded(register_roots(payload, dry_run=bool(options.get("dry_run"))))
+                result = academic.stage_policy(payload, dry_run=bool(options.get("dry_run")))
+                return encoded(result) if options.get("dry_run") else str(result)
         except Rejected as error:
             raise CommandError(error.code or f"Operation declined ({error.status}).") from None
         except (OSError, ValueError):

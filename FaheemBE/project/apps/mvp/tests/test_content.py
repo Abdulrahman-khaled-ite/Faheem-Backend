@@ -809,3 +809,176 @@ class ContentTest(TestCase):
                 with self.assertRaises(Rejected) as limit_err:
                     content.request_guide(account, course, "طلب سادس")
                 self.assertEqual(429, limit_err.exception.status)
+
+    def test_u17_live_scanner_http_service_verifies_clean_and_rejects_infected(self):
+        import os
+        import socket
+        import struct
+        import sys
+        import threading
+        from http.server import HTTPServer
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[5]
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        from services.scanner.server import Handler as ScannerHandler
+
+        class _LoopbackClamd:
+            def __init__(self):
+                self.infected = False
+                self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self._sock.bind(("127.0.0.1", 0))
+                self._sock.listen(4)
+                self.port = self._sock.getsockname()[1]
+                self._stop = False
+                self._thread = threading.Thread(target=self._serve, daemon=True)
+                self._thread.start()
+
+            def _serve(self):
+                self._sock.settimeout(0.2)
+                while not self._stop:
+                    try:
+                        conn, _ = self._sock.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        conn.settimeout(3)
+                        if conn.recv(10) != b"zINSTREAM\0":
+                            continue
+                        while True:
+                            size, = struct.unpack("!I", conn.recv(4))
+                            if size == 0:
+                                break
+                            remaining = size
+                            while remaining:
+                                remaining -= len(conn.recv(remaining))
+                        conn.sendall(b"stream: Eicar-Test-Signature FOUND\0" if self.infected else b"stream: OK\0")
+
+            def close(self):
+                self._stop = True
+                self._sock.close()
+                self._thread.join(timeout=2)
+
+        clamd = _LoopbackClamd()
+        self.addCleanup(clamd.close)
+        httpd = HTTPServer(("127.0.0.1", 0), ScannerHandler)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+        course = insert("courses", {"code": "CS170", "name": "الأمن السيبراني", "original_study_year_id": 2}, returning="id")
+        insert("telegram_admins", {"telegram_id": 1701, "role": "admin", "scopes": json_value(["content"])})
+        student = insert("student_accounts", {"phone": "0912345617", "display_name": "طالب فحص",
+                         "phone_evidence_ref": "u17-phone", "password_hash": "unusable"}, returning="id")
+        insert("telegram_bindings", {"account_id": student, "telegram_id": 1702})
+
+        clean_pdf = b"%PDF-1.7 u17 clean lecture"
+        infected_pdf = b"%PDF-1.7 u17 infected payload"
+
+        telegram = Mock()
+        telegram.pdf.side_effect = lambda fid: clean_pdf if fid == "tg-clean-17" else infected_pdf
+        telegram.document.return_value = "sent"
+
+        scanner_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        cfg = {**settings.MVP_CONFIG, "contribution_policy": "u17-policy", "scanner_url": scanner_url,
+               "scanner_token": "u17-scanner-secret"}
+        env = {"FAHEEM_SCANNER_TOKEN": "u17-scanner-secret", "FAHEEM_CLAMAV_HOST": "127.0.0.1",
+               "FAHEEM_CLAMAV_PORT": str(clamd.port)}
+        with self.settings(MVP_CONFIG=cfg), patch.dict(os.environ, env, clear=False):
+            clean_id = content.submit_contribution(student, course, "ملخص آمن", "rights-17a", "tg-clean-17")
+            dirty_id = content.submit_contribution(student, course, "ملخص مصاب", "rights-17b", "tg-dirty-17")
+            self.assertTrue(content.preview_contribution(1701, clean_id, telegram))
+            clean_row = one("SELECT scanner_state,scanner_digest,preview_digest FROM faheem_mvp.contributions WHERE id=%s", (clean_id,))
+            self.assertEqual({"scanner_state": "clean", "scanner_digest": digest(clean_pdf),
+                              "preview_digest": digest(clean_pdf)}, clean_row)
+
+            clamd.infected = True
+            self.assertFalse(content.preview_contribution(1701, dirty_id, telegram))
+            dirty_row = one("SELECT state,scanner_state,scanner_digest FROM faheem_mvp.contributions WHERE id=%s", (dirty_id,))
+            self.assertEqual({"state": "rejected", "scanner_state": "rejected",
+                              "scanner_digest": digest(infected_pdf)}, dirty_row)
+            self.assertEqual(1, one("SELECT count(*) AS c FROM faheem_mvp.security_audit WHERE action='contribution_scanner_rejected' AND subject_ref=%s", (str(dirty_id),))["c"])
+
+    def test_fr_com_04_study_tips_full_lifecycle_pagination_and_canonical_course_parity(self):
+        course = insert("courses", {"code": "COM04", "name": "بنية الحواسيب", "original_study_year_id": 2}, returning="id")
+        y24 = insert("academic_years", {"start_year": 2024, "label": "2024-2025"}, returning="id")
+        y25 = insert("academic_years", {"start_year": 2025, "label": "2025-2026"}, returning="id")
+        insert("course_offerings", {"course_id": course, "academic_year_id": y24})
+        insert("course_offerings", {"course_id": course, "academic_year_id": y25})
+        mod = 1148
+        insert("telegram_admins", {"telegram_id": mod, "role": "admin", "scopes": json_value(["content"])})
+
+        author1 = insert("student_accounts", {"phone": "0912345618", "display_name": "طالب نصائح أول",
+                         "phone_evidence_ref": "com04-p1", "password_hash": "unusable"}, returning="id")
+        author2 = insert("student_accounts", {"phone": "0912345619", "display_name": "طالب نصائح ثان",
+                         "phone_evidence_ref": "com04-p2", "password_hash": "unusable"}, returning="id")
+        author3 = insert("student_accounts", {"phone": "0912345620", "display_name": "طالب نصائح ثالث",
+                         "phone_evidence_ref": "com04-p3", "password_hash": "unusable"}, returning="id")
+        insert("telegram_bindings", {"account_id": author1, "telegram_id": 1118})
+
+        token1 = identity._new_session(author1)
+        session = self.client.session
+        session["student_token"] = token1
+        session.save()
+        auth1 = {"HTTP_AUTHORIZATION": f"Bearer {token1}"}
+
+        cfg = {**settings.MVP_CONFIG, "contribution_policy": "com04-policy", "content_reads": True}
+        with self.settings(MVP_CONFIG=cfg):
+            # 1) Reject -> Edit -> Resubmit -> Approve lifecycle via Web & Telegram, and block editing after publish.
+            tg_draft = command(1118, f"/tip_draft {course} 2024 com04-tg-r نصيحة مرفوضة أولاً | محتوى أولي قابل للتعديل لاحقاً.")
+            tg_id = tg_draft.split()[-1]
+            command(1118, f"/tip_submit {tg_id}")
+            self.assertIn("com04-tg-r", command(mod, f"/review_tip {tg_id}"))
+            command(mod, f"/moderate_tip {tg_id} reject mod-need-clarity")
+            self.assertEqual("rejected", one("SELECT state FROM faheem_mvp.study_tips WHERE id=%s", (tg_id,))["state"])
+
+            # Student sees rejected tip with course name + year on Web /study-tips and Telegram /my_tips.
+            web_tips_html = self.client.get("/study-tips").content.decode()
+            self.assertIn("بنية الحواسيب", web_tips_html)
+            self.assertIn("2024-2025", web_tips_html)
+            self.assertIn("بنية الحواسيب", command(1118, "/my_tips"))
+
+            # Student edits rejected tip via Web -> state returns to draft, then submits and gets approved for publication.
+            self.assertEqual(302, self.client.post(f"/study-tips/{tg_id}", {
+                "action": "edit", "title": "نصيحة منقّحة لدورة 2024",
+                "body": "تم تعديل النصيحة بإضافة شرح أمثلة المعالجات بشكل أوضح.",
+            }).status_code)
+            self.assertEqual("draft", one("SELECT state FROM faheem_mvp.study_tips WHERE id=%s", (tg_id,))["state"])
+            self.assertEqual(302, self.client.post(f"/study-tips/{tg_id}", {"action": "submit"}).status_code)
+            command(mod, f"/moderate_tip {tg_id} approve mod-ok-2024")
+            with self.assertRaises(Rejected):
+                content.edit_tip(author1, tg_id, "تعديل غير مسموح", "محاولة تعديل بعد النشر النهائي.")
+
+            # Audit trail recorded drafted, edited, submitted, and published events.
+            actions = {row["action"] for row in query(
+                "SELECT action FROM faheem_mvp.security_audit WHERE subject_ref=%s", (tg_id,)
+            )}
+            self.assertTrue({"study_tip_drafted", "study_tip_edited", "study_tip_submitted", "study_tip_published"} <= actions)
+
+            # 2) Same canonical course receives 11 published tips across 2024 & 2025 -> Telegram /tips paginates cleanly!
+            created_ids = []
+            for idx, (acct, yr) in enumerate(
+                [(author1, 2025), (author1, 2025), (author1, 2024)]
+                + [(author2, 2025)] * 4
+                + [(author3, 2024)] * 3,
+                start=2,
+            ):
+                tip_id = content.create_tip(acct, course, yr, f"com04-r-{idx}", f"نصيحة مراجعة رقم {idx:02d}",
+                                            f"ملخص مراجعة منظم ومفيد جداً للطالب رقم {idx:02d}.")
+                content.submit_tip(acct, tip_id)
+                command(mod, f"/moderate_tip {tip_id} approve mod-batch-{idx}")
+                created_ids.append(tip_id)
+
+            api_tips = self.client.get(f"/api/v1/courses/{course}/study-tips", **auth1).json()
+            self.assertEqual(11, len(api_tips))
+            api_owned = self.client.get("/api/v1/student/study-tips", **auth1).json()
+            self.assertEqual("بنية الحواسيب", api_owned[0]["course_name"])
+
+            page1 = command(1118, f"/tips {course}")
+            self.assertIn(f"التالي · /tips {course} p2", page1)
+            page2 = command(1118, f"/tips {course} p2")
+            self.assertIn(f"السابق · /tips {course} p1", page2)
+            self.assertIn("نصيحة منقّحة لدورة 2024", page1 + "\n" + page2)

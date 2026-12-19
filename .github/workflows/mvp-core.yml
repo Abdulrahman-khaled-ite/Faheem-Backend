@@ -76,3 +76,21 @@ jobs:
         with:
           python-version: "3.13"
       - run: python -m unittest discover -s services/guides -v
+
+  scanner:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m unittest discover -s services/scanner -v
+
+  phone-verifier:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m unittest discover -s services/phone_verifier -v

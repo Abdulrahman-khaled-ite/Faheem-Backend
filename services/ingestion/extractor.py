@@ -63,6 +63,12 @@ def extract_rows(page, page_number, profile, *, stats=None):
     required = {"exam_number", "name", "final"}
     if not required.issubset(columns) or len(columns) > 23:
         raise ValueError("INVALID_PROFILE_COLUMNS")
+    allowed = profile.get("allowed_components")
+    if allowed is not None:
+        if not isinstance(allowed, list) or not all(isinstance(k, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,31}", k) for k in allowed):
+            raise ValueError("INVALID_PROFILE_COLUMNS")
+        if not (set(columns) - required).issubset(set(allowed)):
+            raise ValueError("UNAPPROVED_COMPONENT_COLUMN")
     intervals = [(bounds[0], bounds[1], key) for key, bounds in columns.items()]
     intervals.sort()
     if any(not body.x0 <= left < right <= body.x1 for left, right, _ in intervals):
@@ -152,6 +158,8 @@ def _blocked(manifest, *, pages_total, pages_checked, text_layer, failure_reason
 def extract(manifest, profile, data):
     if not data.startswith(b"%PDF-") or hashlib.sha256(data).hexdigest() != manifest["pdf_digest"]:
         raise ValueError("ARTIFACT_INTEGRITY_FAILED")
+    if not isinstance(profile, dict) or profile.get("ocr") or profile.get("multi_scope"):
+        raise ValueError("UNSUPPORTED_CORPUS_MODE")
     with pymupdf.open(stream=data, filetype="pdf") as document:
         total = len(document)
         if document.is_repaired or document.is_encrypted or not 1 <= total <= 150:
@@ -163,6 +171,8 @@ def extract(manifest, profile, data):
         layouts = profile.get("layouts", {None: profile})
         if not isinstance(layouts, dict) or not 1 <= len(layouts) <= 8:
             raise ValueError("INVALID_PROFILE_LAYOUTS")
+        if any(not isinstance(layout, dict) or layout.get("ocr") or layout.get("multi_scope") for layout in layouts.values()):
+            raise ValueError("UNSUPPORTED_CORPUS_MODE")
         candidates = [(key, layout, []) for key, layout in layouts.items()]
         pages_checked = 0
         for page in document:
@@ -184,12 +194,20 @@ def extract(manifest, profile, data):
             return _blocked(manifest, pages_total=total, pages_checked=pages_checked, text_layer=True,
                             failure_reason="AMBIGUOUS_LAYOUT")
         layout_id, selected, pages = candidates[0]
+        body_rect = rectangle(selected["body"])
+        for index, page in enumerate(document, start=1):
+            if page.get_images(full=True) and not page.get_text("words", clip=body_rect):
+                return _blocked(manifest, pages_total=total, pages_checked=index, text_layer=False,
+                                failure_reason="BODY_TEXT_LAYER_MISSING")
         stats = {"pages_total": total, "pages_checked": pages_checked, "text_layer": True,
                  "layout_id": layout_id, "failure_reason": None,
                  "rows_total": 0, "rows_valid": 0, "rows_blank": 0, "rows_absent": 0,
                  "rows_unreadable": 0, "repeated_headers": 0}
         rows = [row for number, page in enumerate(document, start=1)
                 for row in extract_rows(page, number, selected, stats=stats)]
+        if not rows:
+            return _blocked(manifest, pages_total=total, pages_checked=pages_checked, text_layer=True,
+                            failure_reason="NO_ROWS_EXTRACTED")
         if len(rows) > 20000:
             raise ValueError("TOO_MANY_ROWS")
         selection = {"layout_id": layout_id} if layout_id is not None else {}

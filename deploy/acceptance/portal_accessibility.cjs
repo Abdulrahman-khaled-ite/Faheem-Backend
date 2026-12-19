@@ -9,7 +9,7 @@ assert.match(origin.protocol, /^https?:$/);
 assert.equal(origin.href, origin.origin + '/');
 assert.ok(FAHEEM_A11Y_PHONE && FAHEEM_A11Y_PASSWORD && FAHEEM_A11Y_BROWSER,
   'Set the credential of a synthetic student with published results and the Chromium executable path.');
-assert.ok(width === 320 || width === 1280, 'Use a 320px or 1280px viewport.');
+assert.ok([320, 360, 768, 1280].includes(width), 'Use a 320px, 360px, 768px or 1280px viewport.');
 assert.ok(!FAHEEM_A11Y_ZANQA_COURSE || /^[1-9]\d{0,18}$/.test(FAHEEM_A11Y_ZANQA_COURSE), 'Use a synthetic Zanqa course ID.');
 
 async function checkPage(page, path, expectedStatus = 200) {
@@ -41,7 +41,7 @@ async function submitLogin(page) {
 async function run() {
   const browser = await chromium.launch({ executablePath: FAHEEM_A11Y_BROWSER, headless: true });
   try {
-    const context = await browser.newContext({ viewport: { width, height: 800 }, isMobile: width === 320, hasTouch: width === 320 });
+    const context = await browser.newContext({ viewport: { width, height: 800 }, isMobile: width <= 768, hasTouch: width <= 768 });
     const page = await context.newPage();
     await checkPage(page, '/');
     await page.keyboard.press('Tab');

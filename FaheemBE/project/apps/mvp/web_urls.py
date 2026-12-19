@@ -6,13 +6,14 @@ from django.middleware.csrf import get_token
 from django.shortcuts import redirect, render
 from django.template.loader import render_to_string
 from django.urls import path
+from django.utils.timezone import now
 from django.views.decorators.http import require_GET
 from rest_framework.serializers import ChoiceField, IntegerField, RegexField
 
 from . import academic, content, identity, publication, reports
 from .api_urls import library_filters, record_filters, resource_filters, resource_page_url
 from .http import available, checked_params, integer, text, web
-from .support import Rejected, config, digest, encoded, one, query, require
+from .support import Rejected, config, digest, encoded, is_policy_approved, one, query, require
 
 
 def _student(request):
@@ -24,7 +25,8 @@ def _page(request, template, context=None, status=200):
         "can_register": bool(config("phone_verifier_approval")),
         "can_claim": config("academic_claims"), "can_browse": config("content_reads"),
         "can_rank": academic.ranking_enabled(),
-        "can_search_candidates": bool(config("claim_candidate_approval")),
+        "can_search_candidates": bool(identity.claim_candidate_mode()),
+        "exact_id_required": identity.claim_candidate_mode() == "exact_id_only",
         "can_write_tips": bool(config("contribution_policy")),
         "can_search_records": config("academic_reads")}, status=status)
 
@@ -110,7 +112,7 @@ def record_search(request):
     if request.method == "POST":
         result = academic.record_search(account, directory=directory, **record_filters(request.POST))
     return _page(request, "record_search", {"result": result, "filters": request.POST, "directory": directory,
-        "directory_available": bool(config("record_directory_approval")),
+        "directory_available": is_policy_approved(config("record_directory_approval")),
         "years": query("SELECT id,label FROM faheem_mvp.academic_years ORDER BY start_year DESC"),
         "courses": query("SELECT id,name FROM faheem_mvp.courses ORDER BY name,id")})
 
@@ -140,15 +142,20 @@ def claim(request):
 @web(["GET", "POST"], "web-claim", 8)
 def claim_candidates(request):
     account = _student(request)
-    require(config("academic_claims"), 503)
+    claim_status = identity.claim_status(account)
     if request.method == "GET":
-        return _page(request, "claims")
+        return _page(request, "claims", {"claim_status": claim_status})
     action = request.POST.get("action")
     if action == "find":
         data = checked_params(request.POST, year=IntegerField(min_value=1900, max_value=2200),
                               university_id=text(64, required=False, allow_blank=True))
-        options = identity.claim_candidates(account, data["year"], data.get("university_id") or None)
-        return _page(request, "claims", {"options": options, "searched": True})
+        university_id = data.get("university_id") or ""
+        options = identity.claim_candidates(account, data["year"], university_id or None)
+        return _page(request, "claims", {
+            "options": options, "searched": True, "claim_status": claim_status,
+            "year": data["year"], "university_id": university_id,
+            "candidate_limit": options.limit, "candidates_truncated": options.truncated,
+        })
     if action == "provisional":
         identity.provisional_record(account, identity.profile(account)["display_name"])
     else:
@@ -165,13 +172,34 @@ def recovery(request):
         identity.queue_recovery(checked_params(request.POST, phone=text(15))["phone"])
         request.session["recovery_requested"] = True
         return redirect("student_recovery")
-    return _page(request, "recovery", {"requested": request.session.pop("recovery_requested", False)})
+    return _page(request, "recovery", {
+        "requested": request.session.pop("recovery_requested", False),
+        "lost_chat_enabled": identity.lost_chat_recovery_enabled(),
+        "lost_chat_pending": request.session.get("lost_chat_recovery"),
+    })
 
 
 @web(["POST"], "web-auth", 8)
 def reset_password(request):
     identity.reset_password(**checked_params(request.POST, token=text(64, min_length=64, trim_whitespace=False),
                                              password=text(72, trim_whitespace=False)))
+    request.session.flush()
+    return redirect("student_home")
+
+
+@web(["POST"], "web-auth", 8)
+def lost_chat_challenge(request):
+    phone = identity.phone_number(checked_params(request.POST, phone=text(15))["phone"])
+    request.session["lost_chat_recovery"] = {"phone": phone, "challenge": identity.begin_lost_chat_recovery(phone)}
+    return redirect("student_recovery")
+
+
+@web(["POST"], "web-auth", 8)
+def lost_chat_reset(request):
+    pending = request.session.get("lost_chat_recovery")
+    require(pending, 422)
+    data = checked_params(request.POST, proof=text(150, trim_whitespace=False), password=text(72, trim_whitespace=False))
+    identity.complete_lost_chat_recovery(pending["phone"], pending["challenge"], data["proof"], data["password"])
     request.session.flush()
     return redirect("student_home")
 
@@ -200,6 +228,7 @@ def register(request):
         return _page(request, "registration", {
             "pending": pending, "options": options, "searched": True,
             "year": data["year"], "university_id": data.get("university_id", ""),
+            "candidate_limit": options.limit, "candidates_truncated": options.truncated,
         })
     data = checked_params(
         request.POST,
@@ -250,6 +279,7 @@ def telegram_register(request):
             "telegram_onboarding": True, "options": options, "searched": True,
             "token": data["token"], "name": data["name"], "year": data["year"],
             "university_id": data.get("university_id", ""),
+            "candidate_limit": options.limit, "candidates_truncated": options.truncated,
         })
     data = checked_params(
         request.POST,
@@ -371,7 +401,12 @@ def report_data(account, scope=None):
 
 
 def report_html(data, *, single=False):
-    return render_to_string("mvp/report.html", {"report": data, "single": single})
+    return render_to_string("mvp/report.html", {
+        "report": data,
+        "single": single,
+        "labels": reports.report_labels(),
+        "generated_at": now(),
+    })
 
 
 def render_pdf(html):
@@ -391,8 +426,16 @@ def report(request, scope=None):
     data = report_data(account, scope)
     if request.GET.get("pdf") not in ("1", "true", "yes", "on"):
         telegram_delivery = bool(config("pdf_renderer") and config("telegram_token") and identity.bound_telegram(account))
-        return HttpResponse(render_to_string("mvp/report.html", {"report": data, "single": scope is not None,
-                            "telegram_delivery": telegram_delivery, "scope": scope, "csrf_token": get_token(request)}))
+        return HttpResponse(render_to_string("mvp/report.html", {
+            "report": data,
+            "single": scope is not None,
+            "labels": reports.report_labels(),
+            "generated_at": now(),
+            "telegram_delivery": telegram_delivery,
+            "scope": scope,
+            "marks_source_available": bool(publication.marks_source_policy()),
+            "csrf_token": get_token(request),
+        }))
     pdf = render_pdf(report_html(data, single=scope is not None))
     require(digest(encoded(data)) == digest(encoded(report_data(account, scope))), 409)
     return _pdf(pdf, "faheem-results.pdf")
@@ -535,6 +578,8 @@ urlpatterns = [
     path("academic-claim/candidates", claim_candidates, name="student_claim_candidates"),
     path("account/recovery", recovery, name="student_recovery"),
     path("account/recovery/reset", reset_password, name="student_reset"),
+    path("account/recovery/lost-chat/challenge", lost_chat_challenge, name="student_lost_chat_challenge"),
+    path("account/recovery/lost-chat", lost_chat_reset, name="student_lost_chat_reset"),
     path("account/register", register, name="student_register"),
     path("account/register/challenge", register_challenge, name="student_register_challenge"),
     path("account/telegram/register", telegram_register, name="student_telegram_register"),

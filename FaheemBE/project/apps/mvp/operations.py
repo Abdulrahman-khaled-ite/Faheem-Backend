@@ -90,7 +90,8 @@ def _operational_lock(key):
 def request_rescan(actor, root_id, evidence):
     require(allows(actor, "operations") and EVIDENCE.fullmatch(evidence), 403)
     root = one("SELECT * FROM faheem_mvp.faculty_roots WHERE id=%s AND active FOR UPDATE", (root_id,))
-    require(root and config("official_ingestion" if root["scope_id"] else "content_publication"), 404)
+    teaching_ok = config("content_publication") and config("teaching_sync_mode") in {"polling", "polling_and_rescan"}
+    require(root and (config("official_ingestion") if root["scope_id"] else teaching_ok), 404)
     previous = one("SELECT id FROM faheem_mvp.drive_rescan_requests WHERE root_id=%s AND completed_at IS NULL", (root_id,))
     if previous:
         return previous["id"]
@@ -165,21 +166,38 @@ def _scan_route(drive, root, *, page_limit=20, reconcile_limit=100):
 
 @transaction.atomic
 def request_copy_check(actor, copy, evidence):
-    require(allows(actor, "publication") and EVIDENCE.fullmatch(evidence), 403)
-    current = one("""
-        SELECT id,provider_id FROM faheem_mvp.managed_copies WHERE id=%s AND revoked_at IS NULL FOR UPDATE
-    """, (copy,))
-    require(current, 404)
+    require(EVIDENCE.fullmatch(evidence), 403)
+    if type(copy) is int or (isinstance(copy, str) and copy.isdigit()):
+        copy_id = int(copy)
+        require(allows(actor, "publication"), 403)
+        current = one("""
+            SELECT id,provider_id FROM faheem_mvp.managed_copies WHERE id=%s AND revoked_at IS NULL FOR UPDATE
+        """, (copy_id,))
+        require(current, 404)
+        execute("""
+            INSERT INTO faheem_mvp.managed_copy_checks (kind,reference,provider_id,state,checked_at)
+            VALUES ('marks',%s,%s,'unavailable','1970-01-01')
+            ON CONFLICT (kind,reference) DO UPDATE SET checked_at='1970-01-01'
+        """, (str(copy_id), current["provider_id"]))
+        audit("managed_copy_reconciliation_requested", actor, copy_id, evidence)
+        return
+    require(allows(actor, "publication") or allows(actor, "content"), 403)
+    material = one("""
+        SELECT id,provider_id FROM faheem_mvp.educational_materials WHERE id=%s AND withdrawn_at IS NULL FOR UPDATE
+    """, (str(copy),))
+    require(material, 404)
     execute("""
-        INSERT INTO faheem_mvp.managed_copy_checks (kind,reference,provider_id,state,checked_at)
-        VALUES ('marks',%s,%s,'unavailable','1970-01-01')
-        ON CONFLICT (kind,reference) DO UPDATE SET checked_at='1970-01-01'
-    """, (str(copy), current["provider_id"]))
-    audit("managed_copy_reconciliation_requested", actor, copy, evidence)
+        INSERT INTO faheem_mvp.managed_copy_checks
+            (kind,reference,provider_id,state,checked_at,download_check_requested_at)
+        VALUES ('material',%s,%s,'unavailable','1970-01-01',now())
+        ON CONFLICT (kind,reference) DO UPDATE SET checked_at='1970-01-01',download_check_requested_at=now()
+    """, (str(material["id"]), material["provider_id"]))
+    audit("managed_material_reconciliation_requested", actor, material["id"], evidence)
 
 
 def scan(*, requested_only=False):
-    official, teaching = config("official_ingestion"), config("content_publication")
+    official = config("official_ingestion")
+    teaching = config("content_publication") and config("teaching_sync_mode") in {"polling", "polling_and_rescan"}
     if recovery_held() or not (official or teaching):
         return
     with _operational_lock(1) as locked:
@@ -201,7 +219,7 @@ def scan(*, requested_only=False):
             )) ORDER BY waiting_since,r.id
         """, (official, teaching, requested_only))
         ordinary = [root for root in roots if root["scope_id"] is None]
-        if official and ordinary and ordinary[0]["waiting_since"] <= now() - IMPORT_AGING_LIMIT:
+        if not requested_only and official and ordinary and ordinary[0]["waiting_since"] <= now() - IMPORT_AGING_LIMIT:
             _scan_route(drive, ordinary.pop(0), page_limit=1, reconcile_limit=1)
         scopes = {root["scope_id"] for root in roots if root["scope_id"] is not None and _scan_route(drive, root)}
         for scope in sorted(scopes):
@@ -646,7 +664,8 @@ def operation_status(reference, *, include_deliveries=False):
         result = {"kind": "marks", **marks}
     else:
         result = one("""
-            SELECT 'rescan' AS kind,q.completed_at,q.scan_id,s.state,s.error_code,s.next_attempt_at
+            SELECT 'rescan' AS kind,q.root_id,q.requested_at,q.completed_at,q.scan_id,
+                   COALESCE(s.state,'queued') AS state,s.error_code,s.next_attempt_at
             FROM faheem_mvp.drive_rescan_requests q LEFT JOIN faheem_mvp.drive_scan_runs s ON s.id=q.scan_id
             WHERE q.id=%s
         """, (reference,))
@@ -693,7 +712,22 @@ def export_processing_evidence(reference):
         FROM faheem_mvp.processing_row_evidence WHERE job_id=%s
         GROUP BY attempt,disposition,resolution ORDER BY attempt,disposition,resolution
     """, (reference,))
-    return {"schema_version": 1, "operation_id": reference, "operation": status, "row_dispositions": counts}
+    durable = query("""
+        SELECT attempt,evidence_key,row_ref,disposition,reason_code,
+               retained_revision_id,retained_row_ref,retained_publication_version,
+               resolution,review_ref,reviewed_at
+        FROM faheem_mvp.processing_row_evidence
+        WHERE job_id=%s AND (retained_revision_id IS NOT NULL OR reason_code IS NOT NULL OR resolution IS NOT NULL
+                             OR disposition NOT IN ('applied','unchanged'))
+        ORDER BY attempt,evidence_key
+    """, (reference,))
+    return {
+        "schema_version": 1,
+        "operation_id": reference,
+        "operation": status,
+        "row_dispositions": counts,
+        "durable_evidence": durable,
+    }
 
 
 @transaction.atomic
@@ -939,6 +973,11 @@ def checkpoint(version=CURRENT_CHECKPOINT_VERSION):
             ("course_resources", "id,account_id,state,setup_steps,software_attachment_id,zanqa_section,"
                                  "revision_day,reviewed_by,academic_year_id", "id"),
         )
+        u11_durable_evidence = (
+            ("processing_row_evidence", "job_id,attempt,evidence_key,reason_code,retained_row_ref,retained_publication_version",
+             "job_id,attempt,evidence_key"),
+            ("academic_policies", "id,decree_text", "id"),
+        )
         protected = {
             1: legacy,
             2: current,
@@ -951,7 +990,7 @@ def checkpoint(version=CURRENT_CHECKPOINT_VERSION):
             9: with_copy_locations,
             10: with_copy_locations + ingestion_and_identity,
             11: with_copy_locations + ingestion_and_identity + policy_governance,
-            12: with_copy_locations + ingestion_and_identity + policy_governance + s10_resources_and_attribution,
+            12: with_copy_locations + ingestion_and_identity + policy_governance + s10_resources_and_attribution + u11_durable_evidence,
         }[version]
         for table, fields, order in protected:
             fingerprint.update((table + "\n").encode())

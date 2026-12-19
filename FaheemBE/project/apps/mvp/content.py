@@ -12,7 +12,7 @@ from django.utils.timezone import now
 from google.auth.exceptions import GoogleAuthError
 
 from .admin_access import allows
-from .drive import GoogleDrive, check_placement
+from .drive import GoogleDrive, change_availability, check_placement, missing_availability
 from .http import rate_limit
 from .identity import EVIDENCE, audit, student_query
 from .ingestion import IMPORT_AGING_LIMIT, official_work_pending
@@ -245,7 +245,8 @@ def publish_teaching(drive, root, provider_id, version):
     if not teaching:
         return "superseded"
     row = one("""
-        SELECT r.*,f.name FROM faheem_mvp.source_revisions r JOIN faheem_mvp.source_metadata_observations o ON o.revision_id=r.id
+        SELECT r.*,f.id AS drive_file_id,f.scope_id,f.name FROM faheem_mvp.source_revisions r
+        JOIN faheem_mvp.source_metadata_observations o ON o.revision_id=r.id
         JOIN faheem_mvp.drive_files f ON f.id=r.file_id WHERE f.provider_id=%s AND f.root_id=%s
         AND f.availability='available' AND o.provider_version=%s
     """, (provider_id, root["id"], version))
@@ -265,8 +266,21 @@ def publish_teaching(drive, root, provider_id, version):
         return "published"
     path = private_path("snapshots", row["snapshot_ref"] + ".pdf")
     metadata = drive.metadata(provider_id)
-    if not path.is_file() or not metadata or str(metadata.get("version")) != str(version) or not check_placement(drive, root["id"], metadata):
-        return "superseded" if metadata and str(metadata.get("version")) != str(version) else "queued"
+    if not metadata:
+        if missing_availability(drive, provider_id) == "deleted":
+            change_availability({"id": row["drive_file_id"], "scope_id": row["scope_id"]}, "deleted")
+            return "superseded"
+        return "queued"
+    if metadata.get("trashed"):
+        change_availability({"id": row["drive_file_id"], "scope_id": row["scope_id"]}, "deleted")
+        return "superseded"
+    if str(metadata.get("version")) != str(version):
+        return "superseded"
+    if not check_placement(drive, root["id"], metadata):
+        change_availability({"id": row["drive_file_id"], "scope_id": row["scope_id"]}, "withdrawn")
+        return "superseded"
+    if not path.is_file():
+        return "queued"
     body = path.read_bytes()
     if not hmac.compare_digest(row["digest"], digest(body)):
         return "blocked"
@@ -576,10 +590,12 @@ def create_tip(account, course, year, rights, title, body):
     else:
         require(one("SELECT 1 FROM faheem_mvp.courses WHERE id=%s", (course,)), 422)
         year_id = None
-    return insert("study_tips", {
+    entry = insert("study_tips", {
         "id": uuid4(), "account_id": account, "course_id": course, "academic_year_id": year_id,
         "title": title, "body": body, "rights_ref": rights,
     }, returning="id")
+    audit("study_tip_drafted", account, entry, rights)
+    return entry
 
 
 @transaction.atomic
@@ -590,6 +606,7 @@ def edit_tip(account, entry, title, body):
         UPDATE faheem_mvp.study_tips SET title=%s,body=%s,state='draft',updated_at=now(),reviewed_by=NULL,review_ref=NULL
         WHERE id=%s AND account_id=%s AND state IN ('draft','rejected')
     """, (title, body, entry, account)), 409)
+    audit("study_tip_edited", account, entry)
 
 
 @transaction.atomic
@@ -621,8 +638,12 @@ def moderate_tip(actor, entry, evidence, action):
 
 def owned_tips(account):
     return query("""
-        SELECT id,title,body,state,course_id,created_at,updated_at FROM faheem_mvp.study_tips
-        WHERE account_id=%s ORDER BY updated_at DESC,id LIMIT 25
+        SELECT t.id,t.title,t.body,t.state,t.course_id,c.name AS course_name,
+               y.label AS academic_year,t.created_at,t.updated_at
+        FROM faheem_mvp.study_tips t
+        LEFT JOIN faheem_mvp.courses c ON c.id=t.course_id
+        LEFT JOIN faheem_mvp.academic_years y ON y.id=t.academic_year_id
+        WHERE t.account_id=%s ORDER BY t.updated_at DESC,t.id LIMIT 25
     """, (account,))
 
 

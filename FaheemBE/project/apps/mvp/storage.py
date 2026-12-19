@@ -6,7 +6,7 @@ from django.db import transaction
 from django.utils.timezone import now
 from google.auth.exceptions import GoogleAuthError
 
-from .drive import GoogleDrive, check_placement
+from .drive import DriveError, GoogleDrive, check_placement, missing_availability
 from .publication import emit
 from .support import config, digest, execute, insert, one, private_path, query, recovery_held
 
@@ -141,17 +141,106 @@ def _reconcile_copy(drive, kind, item, *, allow_repair):
                     WHERE id=%s AND folder_id IS DISTINCT FROM %s
                 """, (folder, item["id"], folder))
         _record_check(kind, item, state, provider)
+    return state
+
+
+def _managed_folders_to_audit():
+    folders = []
+    root = config("managed_drive_folder")
+    if isinstance(root, str) and root.strip():
+        folders.append((root.strip(), False))
+    year_folders = config("managed_marks_year_folders")
+    if isinstance(year_folders, dict):
+        for folder_id in sorted({v.strip() for v in year_folders.values() if isinstance(v, str) and v.strip()}):
+            if folder_id not in {f for f, _ in folders}:
+                folders.append((folder_id, True))
+    return folders
+
+
+def _reconcile_managed_orphans(drive):
+    """Identify orphan Faheem files on Managed Drive missing from DB and queue them for safe deletion."""
+    retired = 0
+    for folder_id, is_year_folder in _managed_folders_to_audit():
+        try:
+            listing = drive.list_managed_files(folder_id)
+        except (DriveError, GoogleAuthError, OSError, ValueError, httpx.HTTPError):
+            continue
+        files = listing.get("files") if isinstance(listing, dict) else None
+        if not isinstance(files, list):
+            continue
+        for item in files:
+            pid = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(pid, str) or not pid:
+                continue
+            if item.get("mimeType") == "application/vnd.google-apps.folder":
+                continue
+            app_props = item.get("appProperties") if isinstance(item.get("appProperties"), dict) else {}
+            if not is_year_folder and "snapshot" not in app_props:
+                continue
+            referenced = one("""
+                SELECT 1 FROM faheem_mvp.managed_copies WHERE provider_id=%s AND revoked_at IS NULL
+                UNION ALL
+                SELECT 1 FROM faheem_mvp.educational_materials WHERE provider_id=%s AND withdrawn_at IS NULL
+                LIMIT 1
+            """, (pid, pid))
+            if not referenced:
+                if insert("retired_managed_files", {"provider_id": pid}, ignore=True):
+                    retired += 1
+    return retired
+
+
+def _reconcile_faculty_sources(drive):
+    """Verify active Faculty Drive sources backing committed grades/materials and track availability drift."""
+    checked = updated = 0
+    rows = query("""
+        SELECT DISTINCT f.id,f.provider_id,f.availability,f.root_id,root.provider_drive_id
+        FROM faheem_mvp.drive_files f
+        JOIN faheem_mvp.faculty_roots root ON root.id=f.root_id AND root.active
+        JOIN faheem_mvp.source_revisions r ON r.file_id=f.id
+        WHERE f.availability IN ('available', 'unavailable')
+          AND (
+              EXISTS (SELECT 1 FROM faheem_mvp.current_grades g WHERE g.source_revision_id=r.id)
+              OR EXISTS (SELECT 1 FROM faheem_mvp.educational_materials m
+                         WHERE m.source_revision_id=r.id AND m.withdrawn_at IS NULL)
+          )
+        ORDER BY f.id LIMIT 25
+    """)
+    for row in rows:
+        checked += 1
+        try:
+            meta = drive.metadata(row["provider_id"])
+        except (DriveError, GoogleAuthError, OSError, ValueError, httpx.HTTPError):
+            continue
+        if meta is None:
+            new_state = missing_availability(drive, row["provider_id"])
+        elif not isinstance(meta, dict):
+            continue
+        elif meta.get("trashed"):
+            new_state = "deleted"
+        elif ((row["provider_drive_id"] and meta.get("driveId") != row["provider_drive_id"])
+                or not check_placement(drive, row["root_id"], meta)):
+            new_state = "unavailable"
+        else:
+            new_state = "available"
+        if new_state != row["availability"]:
+            execute("UPDATE faheem_mvp.drive_files SET availability=%s WHERE id=%s", (new_state, row["id"]))
+            updated += 1
+    return checked, updated
 
 
 def reconcile_copies(drive=None):
     if recovery_held():
-        return
+        return {"skipped": "recovery_hold"}
     drive = drive or GoogleDrive()
     marks = "JOIN faheem_mvp.source_revisions r ON r.id=m.revision_id WHERE m.revoked_at IS NULL"
     materials = """LEFT JOIN faheem_mvp.source_revisions r ON r.id=m.source_revision_id
         WHERE m.withdrawn_at IS NULL
           AND (r.id IS NULL OR (root.active AND f.availability NOT IN ('deleted', 'withdrawn')))"""
     publication = config("content_publication")
+    summary = {
+        "checked": 0, "verified": 0, "repaired": 0, "unavailable": 0,
+        "orphans_retired": 0, "faculty_checked": 0, "faculty_updated": 0,
+    }
     for enabled, allow_repair, kind, table, reference in (
         (config("official_ingestion"), True, "marks", "managed_copies", marks),
         (config("content_reads") or publication, publication, "material", "educational_materials", materials),
@@ -175,4 +264,17 @@ def reconcile_copies(drive=None):
             ORDER BY c.download_check_requested_at NULLS LAST,c.checked_at NULLS FIRST,m.id LIMIT 25
         """, (kind,))
         for item in rows:
-            _reconcile_copy(drive, kind, item, allow_repair=allow_repair)
+            outcome = _reconcile_copy(drive, kind, item, allow_repair=allow_repair)
+            if outcome in {"verified", "repaired", "unavailable"}:
+                summary["checked"] += 1
+                summary[outcome] += 1
+    has_managed_lister = callable(getattr(type(drive), "list_managed_files", None)) or "list_managed_files" in getattr(drive, "__dict__", {})
+    if has_managed_lister:
+        summary["orphans_retired"] = _reconcile_managed_orphans(drive)
+    if (config("official_ingestion") or publication) and (
+        has_managed_lister or "reconcile_faculty" in getattr(drive, "__dict__", {})
+    ):
+        checked_f, updated_f = _reconcile_faculty_sources(drive)
+        summary["faculty_checked"] = checked_f
+        summary["faculty_updated"] = updated_f
+    return summary

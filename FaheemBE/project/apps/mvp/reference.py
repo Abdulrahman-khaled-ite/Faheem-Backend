@@ -4,8 +4,9 @@ from rest_framework import serializers as s
 
 from .academic import validated
 from .identity import EVIDENCE, audit
+from .identity_repair import require_approved_identity_evidence
 from .publication import emit, invalidate, invalidate_records
-from .support import arabic_key, config, digest, encoded, execute, insert, one, query, require
+from .support import Rejected, arabic_key, config, digest, encoded, execute, insert, one, query, require
 
 
 class Session(s.Serializer):
@@ -185,8 +186,41 @@ def preview_catalogue(payload, fingerprint):
 def preview_roster(payload, fingerprint):
     """Validate and preview an annual Faculty roster import with row-safe references."""
     data = validated(Roster, payload)
-    year = one("SELECT id FROM faheem_mvp.academic_years WHERE start_year=%s", (data["start_year"],))
     submitted = len(data["students"])
+    origin = data.get("evidence_origin") or fingerprint
+    try:
+        require_approved_identity_evidence(data["source_ref"])
+    except Rejected as error:
+        return {
+            "dry_run": True,
+            "checksum": fingerprint,
+            "source_ref": data["source_ref"],
+            "effective_period": data["start_year"],
+            "submitted": submitted,
+            "accepted": 0,
+            "new_identities": 0,
+            "department_assignments": 0,
+            "rejected": submitted,
+            "unmatched": 0,
+            "ready": False,
+            "review_items": [{"ref": "source_ref", "reason": error.code}],
+        }
+    if one("SELECT 1 FROM faheem_mvp.source_revisions WHERE digest=%s", (origin,)):
+        return {
+            "dry_run": True,
+            "checksum": fingerprint,
+            "source_ref": data["source_ref"],
+            "effective_period": data["start_year"],
+            "submitted": submitted,
+            "accepted": 0,
+            "new_identities": 0,
+            "department_assignments": 0,
+            "rejected": submitted,
+            "unmatched": 0,
+            "ready": False,
+            "review_items": [{"ref": "evidence_origin", "reason": "CORROBORATION_ORIGIN_NOT_INDEPENDENT"}],
+        }
+    year = one("SELECT id FROM faheem_mvp.academic_years WHERE start_year=%s", (data["start_year"],))
     if not year:
         return {
             "dry_run": True,
@@ -572,7 +606,10 @@ def import_enrollments(payload, fingerprint):
 @transaction.atomic
 def import_roster(payload, fingerprint):
     data = validated(Roster, payload)
+    require_approved_identity_evidence(data["source_ref"])
     origin = data.get("evidence_origin") or fingerprint
+    require(not one("SELECT 1 FROM faheem_mvp.source_revisions WHERE digest=%s", (origin,)),
+            409, "CORROBORATION_ORIGIN_NOT_INDEPENDENT")
     year = one("SELECT id FROM faheem_mvp.academic_years WHERE start_year=%s FOR UPDATE", (data["start_year"],))
     require(year and _distinct(data["students"], "university_id") and _distinct(data["students"], "exam_number"), 422)
     requested = {student["department_code"] for student in data["students"] if student.get("department_code") is not None}

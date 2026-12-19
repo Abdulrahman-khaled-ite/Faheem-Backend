@@ -420,6 +420,46 @@ class ReportTemplateTest(TestCase):
         self.assertIn("<bdi>2025-2026</bdi>", html)
         self.assertIn("<bdi>0</bdi>", html)
         self.assertNotIn("المعدل التراكمي", html)
+        self.assertIn(".visually-hidden", html)
+        self.assertIn("<footer>", html)
+
+    def test_u14_configurable_report_labels_and_accessibility_matrix(self):
+        import json
+        from pathlib import Path
+        from .. import reports
+
+        custom = {
+            **settings.MVP_CONFIG,
+            "report_institution_label": "جامعة دمشق · كلية الهندسة المعلوماتية",
+            "report_notice_label": "وثيقة علامة مقرر",
+            "report_transcript_label": "السجل الأكاديمي الرسمي",
+            "report_footnote_label": "نسخة إلكترونية معدة للتحقق الرسمي.",
+        }
+        data = {
+            "record": {"official_name": "طالب تجريبي", "department": "هندسة البرمجيات"},
+            "attempts": [{"course": "الخوارزميات", "academic_year": "2025-2026",
+                          "session": "الدورة الأولى", "final_mark": 85}],
+            "evaluation": {"result": None},
+            "progress": [{"year": "2025-2026", "mean": "85.00", "lowest": 85, "highest": 85, "courses": 1}],
+        }
+        with self.settings(MVP_CONFIG=custom):
+            notice_html = report_html(data, single=True)
+            transcript_html = report_html(data, single=False)
+        self.assertIn("جامعة دمشق · كلية الهندسة المعلوماتية", notice_html)
+        self.assertIn("وثيقة علامة مقرر", notice_html)
+        self.assertIn("السجل الأكاديمي الرسمي", transcript_html)
+        self.assertIn("نسخة إلكترونية معدة للتحقق الرسمي.", transcript_html)
+        self.assertIn(".visually-hidden", transcript_html)
+
+        matrix = reports.accessibility_matrix()
+        self.assertEqual([320, 360, 768, 1280], matrix["viewports"])
+        self.assertEqual("ar-SY", matrix["locale"])
+        self.assertEqual("rtl", matrix["direction"])
+        matrix_path = Path(__file__).resolve().parents[5] / "deploy" / "acceptance" / "u14_accessibility_matrix.json"
+        doc = json.loads(matrix_path.read_text(encoding="utf-8"))
+        self.assertEqual("U14", doc["gate"])
+        self.assertEqual(matrix["viewports"], doc["viewports_px"])
+        self.assertEqual(matrix["routes"], doc["routes"])
 
 
 @skipUnless(connection.vendor == "postgresql", "Student workflows require PostgreSQL")
@@ -583,6 +623,84 @@ class PreactivationAndAtomicRegistrationTest(TestCase):
                 WHERE l.account_id=%s AND l.ended_at IS NULL
             """, (acc3,))["provenance"])
 
+    def test_u06_lost_chat_recovery_reverification_and_session_challenge_parameters(self):
+        phone = "0912345689"
+        account = insert("student_accounts", {
+            "phone": phone, "display_name": "طالب مفقود المحادثة",
+            "phone_evidence_ref": "u04:initial", "password_hash": identity._password("old-password-u06-secret"),
+        }, returning="id")
+        insert("telegram_bindings", {"account_id": account, "telegram_id": 8891})
+        stale_session = identity._new_session(account)
+        stale_bind = identity.challenge("bind", account)
+        stale_reset = identity.challenge("reset", account)
+
+        # Disabled by default / disabled string must fail closed (503) and hide UI block.
+        for val in ("", "disabled"):
+            with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "phone_verifier_approval": "u04", "lost_chat_recovery_approval": val}):
+                resp = self.post("auth/recovery/lost-chat/challenge", {"phone": phone})
+                self.assertEqual(503, resp.status_code)
+                self.assertNotIn("student_lost_chat_challenge", self.client.get("/account/recovery").content.decode())
+
+        verifier = Mock()
+        verifier.verify.return_value = "u04:reverse_sms:u06proof"
+        cfg = {
+            **settings.MVP_CONFIG,
+            "phone_verifier_approval": "u04-approved",
+            "lost_chat_recovery_approval": "u06-phone-reverify",
+            "challenge_ttl_minutes": 15,
+            "phone_proof_attempts": 2,
+        }
+        with self.settings(MVP_CONFIG=cfg), patch("apps.mvp.identity.ApprovedPhoneVerifier", return_value=verifier):
+            # Same 202 response shape for existing and nonexistent numbers (no phone enumeration).
+            ch_known = self.post("auth/recovery/lost-chat/challenge", {"phone": phone})
+            ch_unknown = self.post("auth/recovery/lost-chat/challenge", {"phone": "0999888777"})
+            self.assertEqual(202, ch_known.status_code)
+            self.assertEqual(202, ch_unknown.status_code)
+            tok = ch_known.json()["challenge"]
+
+            # Non-matching verifier proof increments proof_attempts up to phone_proof_attempts=2, then 429s.
+            verifier.verify.return_value = None
+            self.assertEqual(422, self.post("auth/recovery/lost-chat", {
+                "phone": phone, "challenge": tok, "proof": "bad-1", "password": "new-password-u06-secret",
+            }).status_code)
+            self.assertEqual(422, self.post("auth/recovery/lost-chat", {
+                "phone": phone, "challenge": tok, "proof": "bad-2", "password": "new-password-u06-secret",
+            }).status_code)
+            self.assertEqual(429, self.post("auth/recovery/lost-chat", {
+                "phone": phone, "challenge": tok, "proof": "bad-3", "password": "new-password-u06-secret",
+            }).status_code)
+
+            # Web /account/recovery lost-chat journey: revokes old Telegram chat, sessions, and open challenges.
+            verifier.verify.return_value = "u04:reverse_sms:u06proof"
+            execute("DELETE FROM faheem_mvp.mvp_rate_limits")
+            self.assertEqual(302, self.client.post("/account/recovery/lost-chat/challenge", {"phone": phone}).status_code)
+            rec_page = self.client.get("/account/recovery")
+            self.assertContains(rec_page, "استعادة الحساب عند فقدان محادثة تيليغرام")
+            self.assertContains(rec_page, "/account/recovery/lost-chat")
+
+            done = self.client.post("/account/recovery/lost-chat", {
+                "proof": "FH-654321", "password": "new-password-u06-secret",
+            })
+            self.assertEqual(302, done.status_code)
+            self.assertIsNone(identity.bound_telegram(account))
+            self.assertEqual(0, one("SELECT count(*) AS total FROM faheem_mvp.student_sessions WHERE account_id=%s", (account,))["total"])
+            self.assertEqual(401, self.client.get("/api/v1/student/profile", HTTP_AUTHORIZATION=f"Bearer {stale_session}").status_code)
+            with self.assertRaises(Rejected):
+                identity.bind(8892, stale_bind)
+            with self.assertRaises(Rejected):
+                identity.reset_password(stale_reset, "another-password-123")
+            self.assertIsNotNone(one("""
+                SELECT 1 FROM faheem_mvp.security_audit
+                WHERE action='lost_chat_recovered' AND actor_id=%s AND evidence_ref='u04:reverse_sms:u06proof'
+            """, (account,)))
+
+            # Student signs in with the new password and binds their replacement Telegram chat 8892.
+            new_tok = identity.login(phone, "new-password-u06-secret")
+            new_bind = identity.challenge("bind", account)
+            identity.bind(8892, new_bind)
+            self.assertEqual(8892, identity.bound_telegram(account)["telegram_id"])
+            self.assertEqual(account, identity.authenticate(new_tok))
+
 
 @skipUnless(connection.vendor == "postgresql", "Concurrency checks require PostgreSQL")
 class ConcurrentRegistrationTest(TransactionTestCase):
@@ -626,3 +744,120 @@ class ConcurrentRegistrationTest(TransactionTestCase):
                 self.assertEqual(1, sum(isinstance(x, str) for x in replay_outcomes))
                 self.assertEqual(1, sum(isinstance(x, Rejected) for x in replay_outcomes))
                 self.assertEqual(1, one("SELECT count(*) AS total FROM faheem_mvp.student_accounts WHERE phone='0912345600'")["total"])
+
+    def test_u04_live_tls_phone_verifier_completes_web_and_telegram_registration(self):
+        import datetime as dt
+        import ipaddress
+        import json
+        import os
+        import ssl
+        import sys
+        import threading
+        import urllib.request
+        from http.server import HTTPServer
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+
+        repo_root = Path(__file__).resolve().parents[5]
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        from services.phone_verifier.server import Handler as VerifierHandler, STORE
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject).issuer_name(subject).public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5))
+            .not_valid_after(dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+            .sign(key, hashes.SHA256())
+        )
+        with TemporaryDirectory() as tmp:
+            cert_path = Path(tmp) / "verifier.crt"
+            key_path = Path(tmp) / "verifier.key"
+            cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+            key_path.write_bytes(key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()
+            ))
+            httpd = HTTPServer(("127.0.0.1", 0), VerifierHandler)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+            httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+            port = httpd.server_address[1]
+            verifier_url = f"https://127.0.0.1:{port}"
+            cfg = {
+                **settings.MVP_CONFIG,
+                "phone_verifier_approval": "u04-reverse-sms-approved",
+                "phone_verifier_url": verifier_url,
+                "phone_verifier_token": "u04-core-token",
+            }
+            env = {
+                "FAHEEM_PHONE_VERIFIER_TOKEN": "u04-core-token",
+                "FAHEEM_INBOUND_SMS_TOKEN": "u04-sim-token",
+                "FAHEEM_PHONE_VERIFIER_MODE": "reverse_sms",
+                "SSL_CERT_FILE": str(cert_path),
+            }
+            with self.settings(MVP_CONFIG=cfg), patch.dict(os.environ, env, clear=False):
+                # 1) Web registration via real ApprovedPhoneVerifier HTTPS calls
+                ch_resp = self.client.post(
+                    "/api/v1/auth/registration/challenge",
+                    {"phone": "0912345681"}, content_type="application/json",
+                )
+                self.assertEqual(202, ch_resp.status_code)
+                chal = ch_resp.json()["challenge"]
+
+                # Unconfirmed proof fails closed before inbound SIM message arrives
+                raw_code = STORE.create("0912345681", chal, mode="reverse_sms")
+                early = self.client.post("/api/v1/auth/registration", {
+                    "phone": "0912345681", "name": "صالح الحسن", "password": "secure-u04-password",
+                    "challenge": chal, "proof": f"FH-{raw_code}",
+                }, content_type="application/json")
+                self.assertEqual(422, early.status_code)
+
+                # Android SIM forwarder posts inbound SMS from the student's +963912345681 SIM
+                req = urllib.request.Request(
+                    f"{verifier_url}/v1/inbound/sms",
+                    data=json.dumps({"sender": "+963912345681", "text": f"FH-{raw_code}", "message_id": "sim-1"}).encode(),
+                    headers={"Authorization": "Bearer u04-sim-token", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                ssl_ctx = ssl.create_default_context(cafile=str(cert_path))
+                with urllib.request.urlopen(req, context=ssl_ctx, timeout=5) as resp:
+                    self.assertTrue(json.load(resp)["matched"])
+
+                reg_resp = self.client.post("/api/v1/auth/registration", {
+                    "phone": "0912345681", "name": "صالح الحسن", "password": "secure-u04-password",
+                    "challenge": chal, "proof": f"FH-{raw_code}",
+                }, content_type="application/json")
+                self.assertEqual(201, reg_resp.status_code)
+                ev = one("SELECT phone_evidence_ref FROM faheem_mvp.student_accounts WHERE phone='0912345681'")["phone_evidence_ref"]
+                self.assertTrue(ev.startswith("u04:reverse_sms:"))
+
+                # 2) Telegram registration via real ApprovedPhoneVerifier HTTPS calls
+                identity.begin_telegram_registration(88404, "0912345682")
+                with STORE._lock:
+                    tg_chal = next(reversed(STORE._items))
+                tg_code = STORE.create("0912345682", tg_chal, mode="reverse_sms")
+                req2 = urllib.request.Request(
+                    f"{verifier_url}/v1/inbound/sms",
+                    data=json.dumps({"sender": "00963912345682", "text": tg_code, "message_id": "sim-2"}).encode(),
+                    headers={"Authorization": "Bearer u04-sim-token", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2, context=ssl_ctx, timeout=5) as resp2:
+                    self.assertTrue(json.load(resp2)["matched"])
+                handoff = identity.verify_telegram_registration(88404, tg_code)
+                identity.finish_telegram_registration(handoff, "خالد النوري", "secure-tg-u04-password")
+                ev2 = one("SELECT phone_evidence_ref FROM faheem_mvp.student_accounts WHERE phone='0912345682'")["phone_evidence_ref"]
+                self.assertTrue(ev2.startswith("u04:reverse_sms:"))

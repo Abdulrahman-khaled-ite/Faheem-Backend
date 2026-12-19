@@ -9,6 +9,18 @@ from .publication import emit, invalidate, scope_fingerprint
 from .support import arabic_key, config, execute, insert, one, query, require
 
 
+_INSUFFICIENT_EVIDENCE_MARKERS = {"name-only", "name_only", "reused-annual", "reused_annual"}
+
+
+def require_approved_identity_evidence(evidence_ref):
+    require(isinstance(evidence_ref, str) and EVIDENCE.fullmatch(evidence_ref), 422, "IDENTITY_EVIDENCE_INVALID")
+    lowered = evidence_ref.strip().lower()
+    require(lowered not in _INSUFFICIENT_EVIDENCE_MARKERS, 422, "IDENTITY_EVIDENCE_INSUFFICIENT")
+    sources = config("identity_evidence_sources") or ()
+    if sources:
+        require(any(evidence_ref.startswith(prefix) for prefix in sources), 422, "IDENTITY_EVIDENCE_SOURCE_UNAPPROVED")
+
+
 def _reconcile_overlap(actor, source, target, year, scope_ids, keep_exam, evidence):
     identities = {row["academic_record_id"]: row["exam_number"] for row in query("""
         SELECT academic_record_id,exam_number FROM faheem_mvp.yearly_exam_identities
@@ -70,7 +82,8 @@ def _reconcile_overlap(actor, source, target, year, scope_ids, keep_exam, eviden
 @transaction.atomic
 def move_official_identity(actor, source, target, evidence, *, year=None, keep_exam=None):
     require(config("academic_claims") and allows(actor, "identity") and allows(actor, "publication"), 403)
-    require(source != target and EVIDENCE.fullmatch(evidence), 422)
+    require(source != target, 422)
+    require_approved_identity_evidence(evidence)
     years = [row["academic_year_id"] for row in query("""
         SELECT i.academic_year_id FROM faheem_mvp.yearly_exam_identities i
         JOIN faheem_mvp.academic_years y ON y.id=i.academic_year_id
@@ -159,8 +172,8 @@ def stage_identity_intent(actor, job_id, row_ref, exam_number, university_id, of
             and isinstance(exam_number, str) and re.fullmatch(r"[0-9]{1,32}", exam_number)
             and isinstance(university_id, str) and 1 <= len(university_id.strip()) <= 64
             and isinstance(official_name, str) and 1 <= len(official_name.strip()) <= 250
-            and isinstance(evidence_ref, str) and EVIDENCE.fullmatch(evidence_ref)
             and isinstance(evidence_origin, str) and re.fullmatch(r"[0-9a-f]{64}", evidence_origin), 422)
+    require_approved_identity_evidence(evidence_ref)
     university_id = university_id.strip()
     normalized = arabic_key(official_name)
     require(bool(normalized), 422)
@@ -230,3 +243,57 @@ def stage_identity_intent(actor, job_id, row_ref, exam_number, university_id, of
     """, (actor, evidence_ref, job_id, row["attempt"], row["evidence_key"])), 409)
     audit("official_identity_intent_staged", actor, f"{job_id}/{row_ref}", evidence_ref)
     return {"observation_id": job["observation_id"], "row_ref": row_ref}
+
+
+def inspect_annual_identity(actor, record_id):
+    """Return a phone-free U10 dossier of annual identities, same-name collisions, and retired numbers."""
+    require(allows(actor, "identity") and allows(actor, "publication"), 403)
+    record = one("""
+        SELECT id,university_id,official_name,normalized_name,department_code,provenance,replaced_by
+        FROM faheem_mvp.academic_records WHERE id=%s
+    """, (record_id,))
+    require(record, 404)
+    identities = query("""
+        SELECT i.academic_year_id,y.start_year,y.label AS academic_year,i.exam_number,
+               i.evidence_ref,i.evidence_origin,i.verified_at
+        FROM faheem_mvp.yearly_exam_identities i
+        JOIN faheem_mvp.academic_years y ON y.id=i.academic_year_id
+        WHERE i.academic_record_id=%s ORDER BY y.start_year DESC,i.exam_number
+    """, (record_id,))
+    same_name = query("""
+        SELECT r.id,r.university_id,r.official_name,r.department_code
+        FROM faheem_mvp.academic_records r
+        WHERE r.provenance='faculty' AND r.replaced_by IS NULL
+          AND r.normalized_name=%s AND r.id<>%s
+        ORDER BY r.id LIMIT 15
+    """, (record["normalized_name"], record_id))
+    retired = query("""
+        SELECT r.academic_year_id,y.start_year,r.exam_number,r.retired_by,r.evidence_ref,r.retired_at
+        FROM faheem_mvp.retired_yearly_exam_identities r
+        JOIN faheem_mvp.academic_years y ON y.id=r.academic_year_id
+        WHERE r.canonical_record_id=%s ORDER BY y.start_year DESC,r.exam_number LIMIT 25
+    """, (record_id,))
+    linked = one("""
+        SELECT count(*) AS total FROM faheem_mvp.academic_account_links
+        WHERE academic_record_id=%s AND ended_at IS NULL
+    """, (record_id,))["total"]
+    audit("official_identity_inspected", actor, record_id)
+    return {
+        "record": {key: record[key] for key in ("id", "university_id", "official_name", "department_code", "provenance", "replaced_by")},
+        "annual_identities": identities,
+        "same_name_records": same_name,
+        "retired_exams_pointing_here": retired,
+        "active_linked_accounts": linked,
+    }
+
+
+def retired_exam_queue(actor, start_year, after="", limit=16):
+    """Return retired annual exam numbers for an academic year for U10 review."""
+    require(allows(actor, "identity") and allows(actor, "publication"), 403)
+    return query("""
+        SELECT r.exam_number,r.canonical_record_id,r.retired_by,r.evidence_ref,r.retired_at
+        FROM faheem_mvp.retired_yearly_exam_identities r
+        JOIN faheem_mvp.academic_years y ON y.id=r.academic_year_id
+        WHERE y.start_year=%s AND r.exam_number>%s
+        ORDER BY r.exam_number LIMIT %s
+    """, (start_year, after, limit))

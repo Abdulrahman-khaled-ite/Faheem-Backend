@@ -9,6 +9,41 @@ from .support import Rejected, config, digest, encoded, execute, insert, one, qu
 LOG = logging.getLogger(__name__)
 
 
+def report_labels():
+    """Return configured U14 notice/transcript Arabic labels with safe fallbacks."""
+    return {
+        "institution": (config("report_institution_label") or "فهيم · كلية الهندسة المعلوماتية")[:120],
+        "notice": (config("report_notice_label") or "إشعار نتيجة")[:80],
+        "transcript": (config("report_transcript_label") or "كشف العلامات")[:80],
+        "footnote": (
+            config("report_footnote_label")
+            or "وثيقة إلكترونية صادرة عن منصة فهيم استناداً إلى المنشورات الرسمية المعتمدة."
+        )[:240],
+    }
+
+
+def accessibility_matrix():
+    """Return the U14 expected Arabic RTL, browser, PDF, and assistive-technology matrix."""
+    return {
+        "locale": "ar-SY",
+        "direction": "rtl",
+        "viewports": [320, 360, 768, 1280],
+        "wcag_tags": ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"],
+        "browsers": ["chromium-desktop", "chromium-mobile", "firefox-desktop"],
+        "assistive_technologies": ["nvda-ar", "voiceover-ar"],
+        "routes": [
+            "/", "/record-search", "/library", "/library/software", "/rankings",
+            "/rankings?scope=study_year&study_year=1", "/rankings?scope=course",
+            "/report", "/account/recovery", "/account/telegram/register",
+            "/account/register", "/contributions", "/study-tips",
+        ],
+        "pdf_requirements": [
+            "embedded_arabic_fonts", "arabic_ligatures", "rtl_table_order",
+            "bdi_numeric_isolation", "searchable_text_layer", "page_break_integrity",
+        ],
+    }
+
+
 @transaction.atomic
 def request_report(account, scope=None):
     from .web_urls import report_data

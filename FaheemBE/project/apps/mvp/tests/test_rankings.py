@@ -267,3 +267,58 @@ class HonourBoardTest(PublicationFixture, TestCase):
         self.assertIn("99.00%", web_resp.content.decode())
         tg_top = command(self.chat, "/rankings overall")
         self.assertIn("99.00", tg_top)
+
+    def test_u13_board_policy_limits_cohorts_disclosure_and_shared_wording(self):
+        insert("departments", {"code": "CS", "name": "هندسة البرمجيات"})
+        policy_id = self._policy(2025, "u13-rules-2025")
+        for row, level, mark in ((1, 3, "94.00"), (2, 3, "90.00"), (3, 3, "85.00")):
+            record = self.records[row]
+            execute("UPDATE faheem_mvp.academic_records SET department_code='CS' WHERE id=%s", (record,))
+            insert("yearly_exam_identities", {"academic_year_id": self.year, "academic_record_id": record,
+                "exam_number": str(2000 + row), "evidence_ref": "u13-roster", "verified_at": now()}, ignore=True)
+            insert("year_end_inputs", {"academic_record_id": record, "academic_year_id": self.year, "study_year_id": level,
+                                       "completeness_ref": "u13-year-end"})
+            insert("annual_academic_evaluations", {"academic_record_id": record, "academic_year_id": self.year,
+                "policy_id": policy_id, "input_revision": 1,
+                "result": json_value({"state": "evaluated", "annual": {"3": mark}, "cumulative": mark})})
+            self._state(record, mark, policy_version="u13-rules-2025")
+
+        # Disclosure other than 'pseudonymous' fails closed across all channels.
+        with self.settings(MVP_CONFIG={**self.flags, "ranking_disclosure": "full_names"}):
+            self.assertEqual(503, self.client.get("/rankings", {"scope": "overall"}).status_code)
+            self.assertEqual(503, self.client.get("/api/v1/rankings", {"scope": "overall"}, **self.auth).status_code)
+
+        # Disabled board scope fails closed with 503 while enabled boards stay available.
+        with self.settings(MVP_CONFIG={**self.flags, "ranking_boards": ["overall", "study_year", "department"]}):
+            self.assertEqual(503, self.client.get("/rankings", {"scope": "course"}).status_code)
+            self.assertEqual(503, self.client.get("/api/v1/rankings", {"scope": "course", "key": str(self.scope)}, **self.auth).status_code)
+            self.assertEqual(200, self.client.get("/api/v1/rankings", {"scope": "overall"}, **self.auth).status_code)
+
+        # Department cohort study years and top-list limit govern results & shared Arabic wording cleanly.
+        u13_cfg = {
+            **self.flags,
+            "ranking_top_limit": 2,
+            "ranking_department_years": [3, 4, 5],
+            "ranking_disclosure": "pseudonymous",
+        }
+        with self.settings(MVP_CONFIG=u13_cfg):
+            board = academic.ranking_board("department", "CS/3/2025")
+            self.assertEqual("ready", board["state"])
+            self.assertEqual("pseudonymous", board["disclosure"])
+            self.assertEqual(2, board["limit"])
+            self.assertEqual(3, board["total_eligible"])
+            self.assertTrue(board["truncated"])
+            self.assertEqual(["94.00", "90.00"], [item["score"] for item in board["items"]])
+            wording = board["wording"]
+            self.assertIn("2", wording["limit"])
+            self.assertIn("3", wording["limit"])
+
+            web = self.client.get("/rankings", {"scope": "department", "key": "CS/3/2025"}).content.decode()
+            tg = command(self.chat, "/rankings department CS/3/2025")
+            api = self.client.get("/api/v1/rankings", {"scope": "department", "key": "CS/3/2025", "details": "true"}, **self.auth).json()
+            for channel_text in (web, tg):
+                self.assertIn(wording["disclosure"], channel_text)
+                self.assertIn(wording["freshness"], channel_text)
+                self.assertIn(wording["limit"], channel_text)
+                self.assertIn(wording["ties"], channel_text)
+            self.assertEqual(wording, api["wording"])

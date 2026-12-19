@@ -505,6 +505,92 @@ class AuditWorkflowTest(PublicationFixture, TestCase):
             terminal = one("SELECT state FROM faheem_mvp.processing_attempts WHERE job_id=%s AND attempt=1", (job["id"],))
             self.assertEqual("blocked", terminal["state"])
 
+    def test_fhm_fr_wch_12_scoped_rescan_lifecycle_sync_gate_and_telegram_visibility(self):
+        course = one("SELECT course_id FROM faheem_mvp.publication_scopes WHERE id=%s", (self.scope,))["course_id"]
+        insert("faculty_roots", {"id": "teach-wch12", "academic_year_id": self.year,
+                                 "evidence_ref": "wch12-ev", "approved_at": now(), "active": True})
+        insert("teaching_roots", {"root_id": "teach-wch12", "course_id": course, "category": "lecture",
+                                  "rights_ref": "wch12-rights"})
+
+        # Disabled teaching_sync_mode rejects teaching rescan cleanly so no orphan pending request is queued.
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "content_publication": True, "teaching_sync_mode": "disabled"}):
+            with self.assertRaises(Rejected):
+                command(42, "/rescan teach-wch12 wch12-disabled")
+
+        cfg = {**settings.MVP_CONFIG, "official_ingestion": True, "content_publication": True,
+               "teaching_sync_mode": "polling"}
+        with self.settings(MVP_CONFIG=cfg):
+            with self.assertRaises(Rejected):
+                command(43, "/rescans")
+            reply = command(42, "/rescan teach-wch12 wch12-ticket")
+            self.assertIn("طلب إعادة المزامنة", reply)
+            rescan_id = reply.split("·")[-1].strip()
+            status = operations.operation_status(rescan_id)
+            self.assertEqual(("rescan", "teach-wch12", "queued"), (status["kind"], status["root_id"], status["state"]))
+            listing = command(42, "/rescans teach-wch12")
+            self.assertIn(rescan_id, listing)
+            self.assertIn("queued", listing)
+
+            # Even when an ordinary teaching root is aged, requested_only=True completes full rescan without 1-page cap.
+            execute("UPDATE faheem_mvp.faculty_roots SET approved_at=now()-interval '1 hour' WHERE id='teach-wch12'")
+            fake_drive = Mock()
+            fake_drive.metadata.return_value = {"id": "teach-wch12", "mimeType": "application/vnd.google-apps.folder", "trashed": False}
+            fake_drive.children.return_value = {"files": []}
+            with patch("apps.mvp.operations.GoogleDrive", return_value=fake_drive):
+                operations.scan(requested_only=True)
+            finished = operations.operation_status(rescan_id)
+            self.assertEqual("completed", finished["state"])
+            self.assertIsNotNone(finished["completed_at"])
+            self.assertIn("scoped_drive_rescan_requested", command(42, "/audit"))
+
+    def test_fhm_fr_adm_12_source_copy_deletion_and_quarantine_controls(self):
+        rev, _ = self.observe("adm12-marks", 1)
+        copy_id = one("SELECT id FROM faheem_mvp.managed_copies WHERE revision_id=%s", (rev,))["id"]
+        course = one("SELECT course_id FROM faheem_mvp.publication_scopes WHERE id=%s", (self.scope,))["course_id"]
+        mat_id = insert("educational_materials", {
+            "id": uuid4(), "course_id": course, "academic_year_id": self.year,
+            "provider_id": "adm12-mat-copy", "source_class": "faculty", "category": "lecture",
+            "rights_ref": "adm12-rights", "title": "ADM12 Lecture", "search_title": "adm12",
+            "attribution": "faculty", "digest": digest("adm12"), "byte_size": 5,
+        }, returning="id")
+        insert("drive_file_dispositions", {"root_id": "test-root", "provider_id": "bad-file-12", "reason": "UNSUPPORTED_MIME_TYPE"})
+        insert("retired_managed_files", {"provider_id": "retired-copy-12"})
+
+        # Unscoped user cannot invoke publication or operations source/copy controls.
+        with self.assertRaises(Rejected):
+            command(43, "/retired_files")
+        with self.assertRaises(Rejected):
+            command(43, "/source_quarantine test-root")
+        with self.assertRaises(Rejected):
+            command(43, f"/reconcile_copy {mat_id} adm12-proof")
+
+        # Publication-scoped admin can inspect priority, copies, retired files, and trigger marks/material copy checks.
+        pub_admin = 9101
+        identity.audit("test_setup", 42, pub_admin)
+        execute("INSERT INTO faheem_mvp.telegram_admins (telegram_id,role,scopes) VALUES (%s,'admin',%s)",
+                (pub_admin, json_value(["publication"])))
+        self.assertIn("retired-copy-12", command(pub_admin, "/retired_files"))
+        self.assertIn(str(copy_id), command(pub_admin, f"/copies {self.scope}"))
+        self.assertIn("revision_id", command(pub_admin, f"/source_priority {self.scope}"))
+        self.assertIn("تحديث حالة المصدر", command(pub_admin, "/source_root test-root disable adm12-disable"))
+        self.assertIn("تحديث حالة المصدر", command(pub_admin, "/source_root test-root enable adm12-enable"))
+        self.assertIn("أُرسل طلب فحص", command(pub_admin, f"/reconcile_copy {copy_id} adm12-marks-chk"))
+        self.assertIn("أُرسل طلب فحص", command(pub_admin, f"/reconcile_copy {mat_id} adm12-mat-chk"))
+        mat_check = one("SELECT kind,download_check_requested_at FROM faheem_mvp.managed_copy_checks WHERE reference=%s", (str(mat_id),))
+        self.assertEqual("material", mat_check["kind"])
+        self.assertIsNotNone(mat_check["download_check_requested_at"])
+
+        # Publication-only admin cannot read operations-scoped quarantine listing; super_admin/operations admin can.
+        with self.assertRaises(Rejected):
+            command(pub_admin, "/source_quarantine test-root")
+        quarantine = command(42, "/source_quarantine test-root")
+        self.assertIn("bad-file-12", quarantine)
+        self.assertIn("UNSUPPORTED_MIME_TYPE", quarantine)
+        help_text = command(pub_admin, "/help")
+        self.assertIn("/retired_files", help_text)
+        self.assertIn("/reconcile_copy", help_text)
+        self.assertNotIn("/source_quarantine", help_text)
+
     def test_outbox_failure_defers_only_that_event_and_retry_keeps_receipt_unique(self):
         emit("MarksReextractionRequested", "broken-fixture", {"operation_id": "test-item"})
         emit("AdministrativeNotificationRequired", "healthy-fixture", {"code": "STUDENT_REGISTERED"})
@@ -828,3 +914,542 @@ class AuditWorkflowTest(PublicationFixture, TestCase):
         job = self.prepare()
         status_data = operation_status(str(job["id"]))
         self.assertIn("row_dispositions", status_data)
+
+    def test_u05_claim_review_provisional_queue_exact_id_and_visitor_disclosure(self):
+        # Set up two official faculty records sharing the same normalized name to exercise ambiguity signals.
+        execute(
+            "UPDATE faheem_mvp.academic_records SET official_name='طالب متشابه الاسم', normalized_name=%s, university_id='U05-101' WHERE id=%s",
+            (arabic_key("طالب متشابه الاسم"), self.records[1]),
+        )
+        execute(
+            "UPDATE faheem_mvp.academic_records SET official_name='طالب متشابه الاسم', normalized_name=%s, university_id='U05-102' WHERE id=%s",
+            (arabic_key("طالب متشابه الاسم"), self.records[2]),
+        )
+        execute("UPDATE faheem_mvp.student_accounts SET display_name='طالب متشابه الاسم' WHERE id=%s", (self.account,))
+
+        # 1) Exact-ID-only candidate policy rejects name-only searches while permitting exact ID lookup.
+        cfg_exact = {**settings.MVP_CONFIG, "academic_claims": True, "claim_candidate_approval": "exact_id_only"}
+        with self.settings(MVP_CONFIG=cfg_exact):
+            with self.assertRaises(Rejected) as missing_id:
+                identity.claim_candidates(self.account, 2025)
+            self.assertEqual(422, missing_id.exception.status)
+            self.assertEqual("UNIVERSITY_ID_REQUIRED", missing_id.exception.code)
+            exact_hits = identity.claim_candidates(self.account, 2025, " U05-101 ")
+            self.assertEqual(1, len(exact_hits))
+            self.assertEqual({"official_name", "academic_year", "department", "candidate"}, set(exact_hits[0]))
+
+        # Disabled string must fail closed (503).
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "academic_claims": True, "claim_candidate_approval": "disabled"}):
+            with self.assertRaises(Rejected) as disabled:
+                identity.claim_candidates(self.account, 2025, "U05-101")
+            self.assertEqual(503, disabled.exception.status)
+
+        # 2) Ambiguous name candidates store match_basis/match_count and feed redacted Admin /claim_review.
+        cfg_name = {**settings.MVP_CONFIG, "academic_claims": True, "claim_candidate_approval": "name_or_id"}
+        with self.settings(MVP_CONFIG=cfg_name):
+            prov_acc = self.student("0912345688")
+            execute("UPDATE faheem_mvp.student_accounts SET display_name='طالب متشابه الاسم' WHERE id=%s", (prov_acc,))
+            prov_record_id = identity.provisional_record(prov_acc, "طالب متشابه الاسم")
+
+            ambig = identity.claim_candidates(prov_acc, 2025)
+            self.assertEqual(2, len(ambig))
+            claim_id = identity.select_candidate(prov_acc, ambig[0]["candidate"])
+
+            with self.assertRaises(Rejected):
+                command(999, f"/claim_review {claim_id}")
+            with self.assertRaises(Rejected):
+                command(999, "/provisional_records")
+            with self.assertRaises(Rejected):
+                command(999, f"/provisional_review {prov_acc}")
+
+            dossier_raw = command(42, f"/claim_review {claim_id}")
+            dossier = json.loads(dossier_raw)
+            self.assertEqual(str(claim_id), dossier["id"])
+            self.assertEqual("exact_name", dossier["match_basis"])
+            self.assertEqual(2, dossier["match_count"])
+            self.assertTrue(dossier["ambiguous_match"])
+            self.assertEqual("user_submitted", dossier["account"]["current_link"]["provenance"])
+            self.assertEqual(2, dossier["target_record"]["same_name_official_count"])
+            self.assertNotIn("0912345688", dossier_raw)
+            self.assertIsNotNone(one("SELECT 1 FROM faheem_mvp.security_audit WHERE action='academic_claim_reviewed' AND subject_ref=%s",
+                                     (str(claim_id),)))
+
+            # 3) Provisional review queue lists user_submitted accounts without phone PII and resolves cleanly via /relink_account.
+            queue_text = command(42, "/provisional_records")
+            self.assertIn(str(prov_acc), queue_text)
+            self.assertIn(str(prov_record_id), queue_text)
+            self.assertNotIn("0912345688", queue_text)
+
+            prov_detail_raw = command(42, f"/provisional_review {prov_acc}")
+            prov_detail = json.loads(prov_detail_raw)
+            self.assertEqual(prov_record_id, prov_detail["provisional_record_id"])
+            self.assertGreaterEqual(len(prov_detail["matching_faculty_candidates"]), 2)
+            self.assertNotIn("0912345688", prov_detail_raw)
+
+            command(42, f"/relink_account {prov_acc} {self.records[1]} u05-provisional-verified")
+            self.assertEqual(self.records[1], one("SELECT replaced_by FROM faheem_mvp.academic_records WHERE id=%s",
+                                                   (prov_record_id,))["replaced_by"])
+            self.assertEqual("لا توجد نتائج إضافية.", command(42, "/provisional_records"))
+
+        # 4) Visitor (unauthenticated) directory disclosure fails closed unless both U05 directory + visitor flags approve.
+        public_url = "/api/v1/public/directory-search"
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "academic_reads": True,
+                                       "record_directory_approval": "approved", "visitor_directory_approval": "disabled"}):
+            denied = self.client.post(public_url, {"name": "طالب متشابه"}, content_type="application/json")
+            self.assertEqual(403, denied.status_code)
+            self.assertEqual({"detail": "VISITOR_DISCLOSURE_DISABLED"}, denied.json())
+
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "academic_reads": True,
+                                       "record_directory_approval": "approved", "visitor_directory_approval": "approved"}):
+            allowed = self.client.post(public_url, {"name": "طالب متشابه"}, content_type="application/json")
+            self.assertEqual(200, allowed.status_code)
+            items = allowed.json()["items"]
+            self.assertEqual(2, len(items))
+            self.assertEqual({"official_name", "department", "provenance"}, set(items[0]))
+
+    def test_u06_admin_audited_lost_chat_clearance_revokes_binding_and_sessions(self):
+        insert("telegram_bindings", {"account_id": self.account, "telegram_id": 8851})
+        old_session = identity._new_session(self.account)
+        stale_bind = identity.challenge("bind", self.account)
+        with self.assertRaises(Rejected):
+            command(999, f"/recover_student_chat {self.account} unauth")
+
+        reply = command(42, f"/recover_student_chat {self.account} u06-in-person-sim-check")
+        reset_code = reply.split()[-1]
+        self.assertIsNone(identity.bound_telegram(self.account))
+        self.assertEqual(0, one("SELECT count(*) AS total FROM faheem_mvp.student_sessions WHERE account_id=%s", (self.account,))["total"])
+        with self.assertRaises(Rejected):
+            identity.authenticate(old_session)
+        with self.assertRaises(Rejected):
+            identity.bind(8852, stale_bind)
+        self.assertIsNotNone(one("""
+            SELECT 1 FROM faheem_mvp.security_audit
+            WHERE action='lost_chat_recovery_issued' AND actor_id=42 AND evidence_ref='u06-in-person-sim-check'
+        """))
+
+        identity.reset_password(reset_code, "u06-admin-reset-password")
+        new_session = identity.login("0912345678", "u06-admin-reset-password")
+        identity.bind(8852, identity.challenge("bind", self.account))
+        self.assertEqual(8852, identity.bound_telegram(self.account)["telegram_id"])
+        self.assertEqual(self.account, identity.authenticate(new_session))
+
+    def test_u10_identity_evidence_sources_corroboration_and_collision_inspection(self):
+        rev_id, _ = self.observe("u10-marks", 1)
+        marks_digest = one("SELECT digest FROM faheem_mvp.source_revisions WHERE id=%s", (rev_id,))["digest"]
+        job = self.prepare()
+        self.finish(job, [self.row(1, 72), self.row(88, 91)])
+
+        # Same-name duplicate official records for collision inspection
+        other = insert("academic_records", {
+            "official_name": "طالب 1", "normalized_name": arabic_key("طالب 1"),
+            "university_id": "U10-COLLIDE", "provenance": "faculty",
+        }, returning="id")
+        insert("yearly_exam_identities", {
+            "academic_year_id": self.year, "exam_number": "111", "academic_record_id": other,
+            "evidence_ref": "faculty_registry:2025-111", "verified_at": now(),
+        })
+
+        # Name-only marker fails everywhere (roster preview/import, repair, and staged intent).
+        bad_roster = {
+            "start_year": 2025, "source_ref": "name-only",
+            "students": [{"university_id": "U10-NEW", "official_name": "طالب مستجد", "exam_number": "88"}],
+        }
+        prev = reference.preview_roster(bad_roster, digest("bad-roster"))
+        self.assertFalse(prev["ready"])
+        self.assertEqual("IDENTITY_EVIDENCE_INSUFFICIENT", prev["review_items"][0]["reason"])
+        with self.assertRaisesMessage(Rejected, "IDENTITY_EVIDENCE_INSUFFICIENT"):
+            reference.import_roster(bad_roster, digest("bad-roster"))
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "academic_claims": True}):
+            with self.assertRaisesMessage(Rejected, "IDENTITY_EVIDENCE_INSUFFICIENT"):
+                identity_repair.move_official_identity(42, self.records[1], other, "name-only")
+
+        # Marks PDF digest cannot act as independent roster evidence_origin.
+        self_corr_roster = {
+            "start_year": 2025, "source_ref": "faculty_registry:roster-2025", "evidence_origin": marks_digest,
+            "students": [{"university_id": "U10-NEW", "official_name": "طالب مستجد", "exam_number": "88"}],
+        }
+        prev_corr = reference.preview_roster(self_corr_roster, digest("self-corr"))
+        self.assertFalse(prev_corr["ready"])
+        self.assertEqual("CORROBORATION_ORIGIN_NOT_INDEPENDENT", prev_corr["review_items"][0]["reason"])
+        with self.assertRaisesMessage(Rejected, "CORROBORATION_ORIGIN_NOT_INDEPENDENT"):
+            reference.import_roster(self_corr_roster, digest("self-corr"))
+
+        # Enforce FAHEEM_IDENTITY_EVIDENCE_SOURCES allowlist across roster, staged intent, and repair.
+        cfg = {**settings.MVP_CONFIG, "academic_claims": True, "official_ingestion": True,
+               "identity_evidence_sources": ["faculty_registry:", "registrar_card:"]}
+        with self.settings(MVP_CONFIG=cfg):
+            unapproved = {**self_corr_roster, "source_ref": "random-note", "evidence_origin": digest("card-origin-u10")}
+            with self.assertRaisesMessage(Rejected, "IDENTITY_EVIDENCE_SOURCE_UNAPPROVED"):
+                reference.import_roster(unapproved, digest("unapproved"))
+            with self.assertRaisesMessage(Rejected, "IDENTITY_EVIDENCE_SOURCE_UNAPPROVED"):
+                command(42, f"/row_identity {job['id']} page:1/row:2 88 U10-NEW unapproved-ref {digest('card-88')} | طالب مستجد")
+
+            with self.assertRaises(Rejected):
+                command(999, f"/identity_check {self.records[1]}")
+            check_raw = command(42, f"/identity_check {self.records[1]}")
+            check = json.loads(check_raw)
+            self.assertEqual(self.records[1], check["record"]["id"])
+            self.assertEqual([other], [row["id"] for row in check["same_name_records"]])
+            self.assertNotIn("0912345678", check_raw)
+
+            command(42, f"/reconcile_annual {other} {self.records[1]} {self.year} 1 faculty_registry:collision-1")
+            retired = command(42, "/retired_exams 2025")
+            self.assertIn("111", retired)
+            self.assertIn("faculty_registry:collision-1", retired)
+            self.assertEqual(1, len(json.loads(command(42, f"/identity_check {self.records[1]}"))["retired_exams_pointing_here"]))
+
+            # Clean approved roster import succeeds with approved prefix & independent origin.
+            ok_roster = {**self_corr_roster, "evidence_origin": digest("independent-faculty-registrar-2025")}
+            self.assertEqual(1, reference.import_roster(ok_roster, digest("ok-roster")))
+
+    def test_fhm_fr_idn_04_interactive_candidate_matching_across_web_api_and_telegram(self):
+        # Faculty record has 4 words and explicit university_id while student registers with 3-word prefix name.
+        execute("""
+            UPDATE faheem_mvp.academic_records
+            SET official_name='أحمد محمد علي الحسن', normalized_name=%s, university_id='IDN04-99'
+            WHERE id=%s
+        """, (arabic_key("أحمد محمد علي الحسن"), self.records[1]))
+        execute("UPDATE faheem_mvp.student_accounts SET display_name='أحمد محمد علي' WHERE id=%s", (self.account,))
+
+        stranger = self.student("0912345687")
+        execute("UPDATE faheem_mvp.student_accounts SET display_name='اسم مختلف تماما' WHERE id=%s", (stranger,))
+
+        tg_student = self.student("0912345686")
+        execute("UPDATE faheem_mvp.student_accounts SET display_name='أحمد محمد علي' WHERE id=%s", (tg_student,))
+        insert("telegram_bindings", {"account_id": tg_student, "telegram_id": 7711})
+
+        cfg = {**settings.MVP_CONFIG, "academic_claims": True, "academic_reads": True, "claim_candidate_approval": "exact_id_only"}
+        with self.settings(MVP_CONFIG=cfg):
+            # 1) Stranger cannot enumerate a faculty record by university_id alone without name correlation.
+            self.assertEqual([], identity.claim_candidates(stranger, 2025, "IDN04-99"))
+
+            # 2) REST API: exact_id_only finds prefix-matched record by exact university_id and records exact_id basis.
+            api_token = identity._new_session(self.account)
+            auth = {"HTTP_AUTHORIZATION": f"Bearer {api_token}"}
+            found = self.client.post(
+                "/api/v1/student/claims/candidates",
+                data=json.dumps({"year": 2025, "university_id": "IDN04-99"}),
+                content_type="application/json",
+                **auth,
+            )
+            self.assertEqual(200, found.status_code)
+            api_candidates = found.json()["candidates"]
+            self.assertEqual(1, len(api_candidates))
+            self.assertEqual("أحمد محمد علي الحسن", api_candidates[0]["official_name"])
+
+            # Web GET & POST /academic-claim/candidates reflects exact_id_required and preserves search filters.
+            session = self.client.session
+            session["student_token"] = api_token
+            session.save()
+            get_page = self.client.get("/academic-claim/candidates")
+            self.assertEqual(200, get_page.status_code)
+            self.assertContains(get_page, "الرقم الجامعي (مطلوب)")
+            post_find = self.client.post("/academic-claim/candidates", {"action": "find", "year": "2025", "university_id": "IDN04-99"})
+            self.assertEqual(200, post_find.status_code)
+            self.assertContains(post_find, 'value="2025"')
+            self.assertContains(post_find, 'value="IDN04-99"')
+            self.assertContains(post_find, "طلب مراجعة الربط")
+
+            # REST select creates pending claim with match_basis='exact_id' and status reflects it cleanly.
+            picked = self.client.post(
+                "/api/v1/student/claims/select",
+                data=json.dumps({"candidate": api_candidates[0]["candidate"]}),
+                content_type="application/json",
+                **auth,
+            )
+            self.assertEqual(202, picked.status_code)
+            claim_id = picked.json()["claim"]
+            self.assertEqual("exact_id", one("SELECT match_basis FROM faheem_mvp.record_claims WHERE id=%s", (claim_id,))["match_basis"])
+
+            status_resp = self.client.get("/api/v1/student/claims/status", **auth)
+            self.assertEqual(200, status_resp.status_code)
+            status_data = status_resp.json()
+            self.assertTrue(status_data["exact_id_required"])
+            self.assertEqual(claim_id, status_data["pending_claim"]["id"])
+
+            pending_page = self.client.get("/academic-claim/candidates")
+            self.assertEqual(200, pending_page.status_code)
+            self.assertContains(pending_page, "لديك طلب ربط قيد المراجعة حالياً")
+            self.assertContains(pending_page, claim_id)
+
+            # 3) Telegram parity: /help reflects exact_id_only, /claim_candidates + /select_candidate + /claim_status work end-to-end.
+            help_text = command(7711, "/help")
+            self.assertIn("/claim_candidates YEAR UNIVERSITY_ID", help_text)
+            self.assertIn("/claim_status", help_text)
+            tg_cands = command(7711, "/claim_candidates 2025 IDN04-99")
+            self.assertIn("أحمد محمد علي الحسن", tg_cands)
+            self.assertIn("/select_candidate ", tg_cands)
+            tg_token = tg_cands.split("/select_candidate ")[1].splitlines()[0].strip()
+            selected_reply = command(7711, f"/select_candidate {tg_token}")
+            self.assertIn("طلب الربط قيد المراجعة", selected_reply)
+            tg_status = command(7711, "/claim_status")
+            self.assertIn("طلب قيد المراجعة", tg_status)
+            self.assertIn("exact_id", tg_status)
+
+    def test_fr_idn_01_bounded_and_tiered_registration_candidates(self):
+        # Create 3 records demonstrating 3-tier specificity ordering:
+        # exact 4-word name > 4-word prefix extension > 3-word prefix extension (alphabetically earlier!).
+        def make_faculty_record(official_name, exam_number):
+            rec = insert("academic_records", {
+                "official_name": official_name,
+                "normalized_name": arabic_key(official_name),
+                "provenance": "faculty",
+            }, returning="id")
+            insert("yearly_exam_identities", {
+                "academic_year_id": self.year, "exam_number": exam_number,
+                "academic_record_id": rec, "evidence_ref": "fr-idn-01-roster", "verified_at": now(),
+            })
+            return rec
+
+        make_faculty_record("محمد نور علي ابراهيم", "8101")
+        make_faculty_record("محمد نور علي الحمصي الخالد", "8102")
+        make_faculty_record("محمد نور علي الحمصي", "8103")
+
+        verifier = Mock()
+        verifier.verify.return_value = "synthetic:fr-idn-01"
+        cfg = {
+            **settings.MVP_CONFIG,
+            "phone_verifier_approval": "synthetic",
+            "phone_verifier_url": "https://verifier.invalid",
+            "phone_verifier_token": "tok",
+            "academic_claims": True,
+            "claim_candidate_approval": "name_or_id",
+        }
+        with self.settings(MVP_CONFIG=cfg), patch("apps.mvp.identity.ApprovedPhoneVerifier", return_value=verifier):
+            chal_resp = self.client.post(
+                "/api/v1/auth/registration/challenge",
+                data=json.dumps({"phone": "0912345685"}),
+                content_type="application/json",
+            )
+            self.assertEqual(202, chal_resp.status_code)
+            chal = chal_resp.json()["challenge"]
+
+            ranked_resp = self.client.post(
+                "/api/v1/auth/registration/candidates",
+                data=json.dumps({
+                    "phone": "0912345685", "challenge": chal, "proof": "ok",
+                    "name": "محمد نور علي الحمصي", "year": 2025,
+                }),
+                content_type="application/json",
+            )
+            self.assertEqual(200, ranked_resp.status_code)
+            body = ranked_resp.json()
+            self.assertEqual(15, body["limit"])
+            self.assertFalse(body["truncated"])
+            self.assertEqual([
+                "محمد نور علي الحمصي",
+                "محمد نور علي الحمصي الخالد",
+                "محمد نور علي ابراهيم",
+            ], [row["official_name"] for row in body["candidates"]])
+
+            # When limit=1 and 3 matches exist, truncated=True and match_count=2 preserves ambiguity detection!
+            with self.settings(MVP_CONFIG={**cfg, "claim_candidate_limit": 1}):
+                capped_resp = self.client.post(
+                    "/api/v1/auth/registration/candidates",
+                    data=json.dumps({
+                        "phone": "0912345685", "challenge": chal,
+                        "name": "محمد نور علي الحمصي", "year": 2025,
+                    }),
+                    content_type="application/json",
+                )
+                self.assertEqual(200, capped_resp.status_code)
+                capped = capped_resp.json()
+                self.assertEqual(1, capped["limit"])
+                self.assertTrue(capped["truncated"])
+                self.assertEqual(["محمد نور علي الحمصي"], [row["official_name"] for row in capped["candidates"]])
+
+                # Web /account/register reflects truncation notice cleanly too.
+                self.assertEqual(302, self.client.post("/account/register/challenge", {"phone": "0912345684"}).status_code)
+                web_reg = self.client.post("/account/register", {
+                    "action": "find_candidates", "name": "محمد نور علي الحمصي", "proof": "ok", "year": 2025,
+                })
+                self.assertEqual(200, web_reg.status_code)
+                self.assertContains(web_reg, "تم عرض أعلى 1 نتيجة مطابقة")
+
+                # Atomic registration with capped candidate records match_count >= 2 (ambiguous_match=True for staff).
+                cand_token = capped["candidates"][0]["candidate"]
+                done = self.client.post(
+                    "/api/v1/auth/registration",
+                    data=json.dumps({
+                        "phone": "0912345685", "name": "محمد نور علي الحمصي", "password": "synthetic-password-123",
+                        "challenge": chal, "record_mode": "candidate", "candidate": cand_token,
+                    }),
+                    content_type="application/json",
+                )
+                self.assertEqual(201, done.status_code)
+                acc = one("SELECT id FROM faheem_mvp.student_accounts WHERE phone='0912345685'")["id"]
+                claim_row = one("SELECT id,match_count FROM faheem_mvp.record_claims WHERE account_id=%s", (acc,))
+                self.assertGreaterEqual(claim_row["match_count"], 2)
+                dossier = json.loads(command(42, f"/claim_review {claim_row['id']}"))
+                self.assertTrue(dossier["ambiguous_match"])
+
+                # Telegram /claim_candidates also warns when candidates exceed configured limit.
+                tg_acc = self.student("0912345683")
+                execute("UPDATE faheem_mvp.student_accounts SET display_name='محمد نور علي الحمصي' WHERE id=%s", (tg_acc,))
+                insert("telegram_bindings", {"account_id": tg_acc, "telegram_id": 7712})
+                tg_reply = command(7712, "/claim_candidates 2025")
+                self.assertIn("تم عرض أعلى 1 نتيجة", tg_reply)
+
+    def test_fr_idn_03_exact_university_id_normalization_and_safe_preview(self):
+        # Faculty record has uppercase alphanumeric university_id and 4-word name; second record has NULL university_id.
+        execute("""
+            UPDATE faheem_mvp.academic_records
+            SET official_name='أحمد محمد علي الحسن', normalized_name=%s, university_id='U05-2025'
+            WHERE id=%s
+        """, (arabic_key("أحمد محمد علي الحسن"), self.records[1]))
+        execute("""
+            UPDATE faheem_mvp.academic_records
+            SET official_name='أحمد محمد علي الحسن', normalized_name=%s, university_id=NULL
+            WHERE id=%s
+        """, (arabic_key("أحمد محمد علي الحسن"), self.records[2]))
+
+        two_word_acc = self.student("0912345682")
+        execute("UPDATE faheem_mvp.student_accounts SET display_name='أحمد الحسن' WHERE id=%s", (two_word_acc,))
+        omitted_mid_acc = self.student("0912345681")
+        execute("UPDATE faheem_mvp.student_accounts SET display_name='أحمد محمد الحسن' WHERE id=%s", (omitted_mid_acc,))
+        insert("telegram_bindings", {"account_id": omitted_mid_acc, "telegram_id": 7713})
+        stranger_acc = self.student("0912345680")
+        execute("UPDATE faheem_mvp.student_accounts SET display_name='أحمد الغريب' WHERE id=%s", (stranger_acc,))
+
+        cfg = {**settings.MVP_CONFIG, "academic_claims": True, "academic_reads": True, "claim_candidate_approval": "exact_id_only"}
+        with self.settings(MVP_CONFIG=cfg):
+            # 1) Arabic-Indic digits + lowercase university_id match canonical 'U05-2025' for 2-word student name,
+            #    while record[2] (university_id IS NULL) is excluded and preview redacts IDs/exam numbers.
+            hits = identity.claim_candidates(two_word_acc, 2025, " u٠٥-٢٠٢٥ ")
+            self.assertEqual(1, len(hits))
+            self.assertEqual({"official_name", "academic_year", "department", "candidate"}, set(hits[0]))
+            self.assertEqual("أحمد محمد علي الحسن", hits[0]["official_name"])
+            audit_row = one("""
+                SELECT evidence_ref FROM faheem_mvp.security_audit
+                WHERE actor_id=%s AND action='academic_candidates_previewed' ORDER BY id DESC LIMIT 1
+            """, (two_word_acc,))
+            self.assertEqual("exact-id", audit_row["evidence_ref"])
+
+            # Selecting candidate links pending claim with match_basis='exact_id'.
+            claim_id = identity.select_candidate(two_word_acc, hits[0]["candidate"])
+            self.assertEqual("exact_id", one("SELECT match_basis FROM faheem_mvp.record_claims WHERE id=%s", (claim_id,))["match_basis"])
+
+            # 2) Omitted middle name + Telegram Arabic-numeral year/ID lookup succeeds cleanly.
+            tg_reply = command(7713, "/claim_candidates ٢٠٢٥ u٠٥-٢٠٢٥")
+            self.assertIn("أحمد محمد علي الحسن", tg_reply)
+            self.assertIn("/select_candidate ", tg_reply)
+            self.assertNotIn("U05-2025", tg_reply)
+
+            # 3) Stranger cannot enumerate by guessing exact university_id without matching name identity.
+            self.assertEqual([], identity.claim_candidates(stranger_acc, 2025, "U05-2025"))
+
+            # 4) Once approved, own record search shares identical Arabic-digit + case-insensitive university_id normalization.
+            identity.approve_claim(claim_id, 42, "registrar_card:u05-2025")
+            search_res = academic.record_search(two_word_acc, university_id="u٠٥-٢٠٢٥")
+            self.assertEqual([self.records[1]], [row["id"] for row in search_res["items"]])
+
+    def test_fr_adm_04_role_aware_help_topics_dual_scopes_and_unknown_fallback(self):
+        # 1) Public guest sees public/onboarding help without privileged commands and fails closed on admin topics.
+        guest_help = command(7740, "/help")
+        self.assertIn("الدور الحالي · مستخدم عام", guest_help)
+        self.assertNotIn("/stats", guest_help)
+        self.assertNotIn("/audit", guest_help)
+        denied_topic = command(7740, "/help policy")
+        self.assertIn("هذا القسم غير متاح ضمن صلاحياتك الحالية", denied_topic)
+        self.assertNotIn("/policies", denied_topic)
+
+        # 2) Linked student sees student commands (including contribution/guide commands when enabled) and unknown-command hint.
+        insert("telegram_bindings", {"account_id": self.account, "telegram_id": 7741})
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "content_reads": True, "contribution_policy": True}):
+            student_help = command(7741, "/help")
+            self.assertIn("الدور الحالي · طالب موثّق", student_help)
+            self.assertIn("/guide_refresh", student_help)
+            self.assertIn("/contribute", student_help)
+            self.assertIn("/software_draft", student_help)
+            unknown_student = command(7741, "/nonexistent_command")
+            self.assertTrue(unknown_student.startswith("الأمر غير معروف."))
+            self.assertNotIn("/stats", unknown_student)
+
+        # 3) Single-scope admin ('operations' only): sees /stats, excludes dual-scope /resolve_row and ungranted topics.
+        insert("telegram_admins", {"telegram_id": 7742, "role": "admin", "scopes": json_value(["operations"])})
+        ops_help = command(7742, "/help")
+        self.assertIn("الدور الحالي · مشرف (operations)", ops_help)
+        self.assertIn("/stats", ops_help)
+        self.assertNotIn("/resolve_row", ops_help)
+        self.assertNotIn("/policies", ops_help)
+        self.assertIn("/help operations", ops_help)
+        self.assertNotIn("/help policy", ops_help)
+        self.assertIn("[operations]", command(7742, "/help operations"))
+        self.assertIn("هذا القسم غير متاح", command(7742, "/help super_admin"))
+
+        # 4) Dual-scope admin ('operations' + 'identity'): unlocks /resolve_row cleanly while excluding /audit.
+        insert("telegram_admins", {"telegram_id": 7743, "role": "admin", "scopes": json_value(["operations", "identity"])})
+        dual_help = command(7743, "/help")
+        self.assertIn("الدور الحالي · مشرف (identity, operations)", dual_help)
+        self.assertIn("/resolve_row", dual_help)
+        self.assertNotIn("/audit", dual_help)
+
+        # 5) Super admin + active recovery approver: topic filter delivers compact scoped blocks without leaking or truncating.
+        insert("recovery_approvers", {"telegram_id": 42, "active": True, "evidence_ref": "fr-adm-04"})
+        super_help = command(42, "/help")
+        self.assertIn("الإدارة العليا (super_admin) + مفوّض تعافي", super_help)
+        self.assertIn("/audit [AFTER]", super_help)
+        self.assertIn("/request_recovery", super_help)
+        self.assertIn("/admin TELEGRAM_ID SCOPES", command(42, "/help super_admin"))
+        self.assertIn("/request_recovery OLD NEW EVIDENCE", command(42, "/help recovery"))
+
+    def test_fr_adm_05_user_listing_filters_cursor_pagination_and_redaction(self):
+        # Create 17 Telegram-bound accounts (plus setUp's self.account) to test multi-page cursor pagination + filters.
+        bound_ids = []
+        for idx in range(17):
+            acc = self.student(f"09123460{idx:02d}")
+            execute("UPDATE faheem_mvp.student_accounts SET display_name=%s WHERE id=%s", (f"اسم محجوب {idx}", acc))
+            insert("telegram_bindings", {"account_id": acc, "telegram_id": 8500 + idx})
+            bound_ids.append(acc)
+
+        # Link first bound account to official faculty record, second to provisional user_submitted, third with pending claim.
+        insert("academic_account_links", {"account_id": bound_ids[0], "academic_record_id": self.records[1], "evidence_ref": "fr-adm-05-fac"})
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "academic_claims": True}):
+            identity.provisional_record(bound_ids[1], "طالب مؤقت فحص")
+        insert("record_claims", {
+            "id": uuid4(), "account_id": bound_ids[2], "record_id": self.records[2],
+            "match_basis": "invitation", "match_count": 1,
+        })
+
+        insert("telegram_admins", {"telegram_id": 7750, "role": "admin", "scopes": json_value(["operations"])})
+        insert("telegram_admins", {"telegram_id": 7751, "role": "admin", "scopes": json_value(["identity"])})
+
+        # 1) Operations-only admin is rejected; identity admin is authorized.
+        with self.assertRaises(Rejected):
+            command(7750, "/users")
+        with self.assertRaises(Rejected):
+            command(7751, "/users bad=1")
+
+        # 2) Filtered pagination preserves bound=1 across page 1 (15 rows) and page 2 (2 rows) with zero PII.
+        page1 = command(7751, "/users bound=1")
+        page1_lines = page1.splitlines()
+        self.assertEqual(16, len(page1_lines))  # 15 JSON rows + cursor line
+        self.assertTrue(page1_lines[-1].startswith("/users bound=1 "))
+        cursor_cmd = page1_lines[-1]
+        page2 = command(7751, cursor_cmd)
+        self.assertEqual(2, len(page2.splitlines()))
+        combined = page1 + "\n" + page2
+        for secret in ("0912346000", "اسم محجوب", "8500", "0912345678", "طالب مؤقت فحص"):
+            self.assertNotIn(secret, combined)
+
+        # 3) Provenance & pending filters return exact expected redacted rows.
+        fac_only = [json.loads(line) for line in command(7751, "/users provenance=faculty").splitlines()]
+        self.assertEqual([bound_ids[0]], [row["id"] for row in fac_only])
+        self.assertEqual("faculty", fac_only[0]["link_provenance"])
+
+        prov_only = [json.loads(line) for line in command(7751, "/users provenance=user_submitted").splitlines()]
+        self.assertEqual([bound_ids[1]], [row["id"] for row in prov_only])
+        self.assertEqual("user_submitted", prov_only[0]["link_provenance"])
+
+        pend_only = [json.loads(line) for line in command(7751, "/users pending=1").splitlines()]
+        self.assertEqual([bound_ids[2]], [row["id"] for row in pend_only])
+        self.assertTrue(pend_only[0]["pending_claim"])
+        self.assertIsNone(pend_only[0]["link_provenance"])
+
+        # 4) Redacted audit log records admin_user_list_read without PII.
+        audit_row = one("""
+            SELECT subject_ref,evidence_ref FROM faheem_mvp.security_audit
+            WHERE actor_id=7751 AND action='admin_user_list_read' ORDER BY id DESC LIMIT 1
+        """)
+        self.assertEqual("students", audit_row["subject_ref"])
+        self.assertEqual("pending=1", audit_row["evidence_ref"])

@@ -79,10 +79,11 @@ def registration_candidates(request):
         university_id=text(64, required=False, allow_blank=True),
         proof=text(150, required=False, allow_blank=True, trim_whitespace=False),
     )
-    return {"candidates": identity.preactivation_candidates(
+    candidates = identity.preactivation_candidates(
         data["challenge"], data["name"], data["year"], data.get("university_id") or None,
         phone=data["phone"], proof=data.get("proof") or None,
-    )}
+    )
+    return {"candidates": candidates, "limit": candidates.limit, "truncated": candidates.truncated}
 
 
 @api("POST", "auth", 8)
@@ -125,6 +126,18 @@ def recovery(request):
 @api("POST", "auth", 8)
 def reset_password(request):
     identity.reset_password(**checked_params(json_body(request), token=_token(), password=_secret()))
+    return HttpResponse(status=204)
+
+
+@api("POST", "auth", 8)
+def lost_chat_challenge(request):
+    return _status({"challenge": identity.begin_lost_chat_recovery(**_phone_input(request))}, 202)
+
+
+@api("POST", "auth", 8)
+def lost_chat_reset(request):
+    data = _phone_input(request, challenge=_token(), proof=text(150, trim_whitespace=False), password=_secret())
+    identity.complete_lost_chat_recovery(data["phone"], data["challenge"], data["proof"], data["password"])
     return HttpResponse(status=204)
 
 
@@ -202,6 +215,11 @@ def directory_search(request):
     return academic.record_search(_account(request), directory=True, **record_filters(json_body(request)))
 
 
+@api("POST", "public-directory-search", 15)
+def public_directory_search(request):
+    return academic.visitor_directory_search(**record_filters(json_body(request)))
+
+
 @api("POST")
 def claim(request):
     account = _account(request)
@@ -219,8 +237,9 @@ def provisional(request):
 def claim_candidates(request):
     account = _account(request)
     data = checked_params(json_body(request), year=s.IntegerField(min_value=1900, max_value=2200),
-                          university_id=text(64, required=False))
-    return {"candidates": identity.claim_candidates(account, **data)}
+                          university_id=text(64, required=False, allow_blank=True))
+    candidates = identity.claim_candidates(account, data["year"], data.get("university_id") or None)
+    return {"candidates": candidates, "limit": candidates.limit, "truncated": candidates.truncated}
 
 
 @api("POST", "claim-selection", 8)
@@ -228,6 +247,11 @@ def select_candidate(request):
     account = _account(request)
     data = checked_params(json_body(request), candidate=_token())
     return _status({"claim": identity.select_candidate(account, data["candidate"])}, 202)
+
+
+@api("GET")
+def claim_status(request):
+    return identity.claim_status(_account(request))
 
 
 @api("GET")
@@ -460,6 +484,8 @@ urlpatterns = [
     path("auth/logout", logout),
     path("auth/recovery", recovery),
     path("auth/recovery/reset", reset_password),
+    path("auth/recovery/lost-chat/challenge", lost_chat_challenge),
+    path("auth/recovery/lost-chat", lost_chat_reset),
     path("auth/password", change_password),
     path("student/profile", profile),
     path("student/telegram-code", binding_code),
@@ -470,10 +496,12 @@ urlpatterns = [
     path("student/reports/<uuid:report_id>", report_status),
     path("student/record-search", search_record),
     path("student/directory-search", directory_search),
+    path("public/directory-search", public_directory_search),
     path("student/claims", claim),
     path("student/claims/provisional", provisional),
     path("student/claims/candidates", claim_candidates),
     path("student/claims/select", select_candidate),
+    path("student/claims/status", claim_status),
     path("courses", courses),
     path("courses/<int:course>/resources", resources),
     path("courses/<int:course>/guide-assessments", guide_assessments),

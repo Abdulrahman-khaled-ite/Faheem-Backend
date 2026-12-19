@@ -235,6 +235,133 @@ class DriveDestinationTest(PublicationFixture, TestCase):
             with self.assertRaisesMessage(CommandError, "MANAGED_DESTINATION_NOT_WRITABLE"):
                 call_command("mvp", "drive-preflight", stdout=StringIO())
 
+    def test_u07_preflight_catches_nested_mydrive_overlap_and_acl_omission(self):
+        nested_sub = "mydrive-sub"
+        self.objects[_ROOT]["driveId"] = None
+        self.objects[_ROOT]["parents"] = [nested_sub]
+        self.objects[nested_sub] = {
+            **metadata(nested_sub, "platform-root", mime=_FOLDER),
+            "driveId": None,
+            "capabilities": {"canListChildren": True, "canEdit": False, "canAddChildren": False},
+        }
+        execute("UPDATE faheem_mvp.faculty_roots SET provider_drive_id=NULL WHERE id=%s", (_ROOT,))
+
+        def route(method, url, managed=False, **kwargs):
+            if f"/files/{nested_sub}" in url and not managed:
+                return httpx.Response(200, json=self.objects[nested_sub])
+            return self._request(method, url, managed=managed, **kwargs)
+
+        self.requests.side_effect = route
+        with patch("apps.mvp.drive.GoogleDrive", return_value=self.drive):
+            with self.assertRaisesMessage(CommandError, "DRIVE_STORAGE_OVERLAP"):
+                call_command("mvp", "drive-preflight", stdout=StringIO())
+
+        self.objects[_ROOT]["parents"] = []
+        self.drive.credentials["managed"] = Mock(service_account_email="stranger@example.invalid")
+        with patch("apps.mvp.drive.GoogleDrive", return_value=self.drive):
+            with self.assertRaisesMessage(CommandError, "MANAGED_DESTINATION_ACL_UNVERIFIED"):
+                call_command("mvp", "drive-preflight", stdout=StringIO())
+
+    def test_u07_register_roots_batch_dry_run_idempotent_and_conflict_checks(self):
+        course = one("SELECT course_id FROM faheem_mvp.publication_scopes WHERE id=%s", (self.scope,))["course_id"]
+        manifest = {
+            "evidence_ref": "u07-manifest-2025",
+            "start_year": 2025,
+            "provider_drive_id": "u07-shared-drive",
+            "roots": [
+                {"root_id": "u07-marks-root", "scope_id": self.scope, "parser_profile_id": "test-profile"},
+                {"root_id": "u07-teach-root", "course_id": course, "category": "slides", "rights_ref": "u07-rights"},
+            ],
+        }
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "u07-roots.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            dry_out = StringIO()
+            call_command("mvp", "register-roots", str(path), "--dry-run", stdout=dry_out)
+            self.assertEqual(
+                {"dry_run": True, "total": 2, "new_roots": 2, "existing_roots": 0, "marks_roots": 1, "teaching_roots": 1},
+                json.loads(dry_out.getvalue()),
+            )
+            self.assertIsNone(one("SELECT id FROM faheem_mvp.faculty_roots WHERE id='u07-marks-root'"))
+
+            apply_out = StringIO()
+            call_command("mvp", "register-roots", str(path), stdout=apply_out)
+            self.assertEqual(
+                {"dry_run": False, "total": 2, "new_roots": 2, "existing_roots": 0, "marks_roots": 1, "teaching_roots": 1},
+                json.loads(apply_out.getvalue()),
+            )
+            self.assertFalse(one("SELECT active FROM faheem_mvp.faculty_roots WHERE id='u07-marks-root'")["active"])
+            self.assertEqual("slides", one("SELECT category FROM faheem_mvp.teaching_roots WHERE root_id='u07-teach-root'")["category"])
+
+            replay_out = StringIO()
+            call_command("mvp", "register-roots", str(path), stdout=replay_out)
+            self.assertEqual(
+                {"dry_run": False, "total": 2, "new_roots": 0, "existing_roots": 2, "marks_roots": 1, "teaching_roots": 1},
+                json.loads(replay_out.getvalue()),
+            )
+
+            # Mutating a binding on an already-registered root must fail closed.
+            manifest["roots"][1]["category"] = "lecture"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesMessage(CommandError, "FACULTY_ROOT_ALREADY_REGISTERED"):
+                call_command("mvp", "register-roots", str(path), stdout=StringIO())
+
+            # Managed storage overlap fails closed.
+            path.write_text(json.dumps({
+                "evidence_ref": "u07-overlap", "start_year": 2025,
+                "roots": [{"root_id": "platform-root", "scope_id": self.scope, "parser_profile_id": "test-profile"}],
+            }), encoding="utf-8")
+            with self.assertRaisesMessage(CommandError, "DRIVE_STORAGE_OVERLAP"):
+                call_command("mvp", "register-roots", str(path), stdout=StringIO())
+
+    def test_u08_stage_copy_handles_ambiguous_interrupted_uploads_and_throttle_retries(self):
+        base = self._request
+        # 1) Ambiguous previous upload that actually succeeded and verifies: return idempotently without POST.
+        def verified_prior(method, url, managed=False, **kwargs):
+            if method == "GET" and url.endswith("/files"):
+                return httpx.Response(200, json={"files": [{"id": "copy-result"}]})
+            return base(method, url, managed=managed, **kwargs)
+
+        self.requests.side_effect = verified_prior
+        self.assertEqual("copy-result", self.drive.stage_copy("op-idem", self.pdf, year=2025))
+        self.assertFalse(any(c.args[0] == "POST" for c in self.requests.call_args_list))
+
+        # 2) Corrupted orphaned prior upload from ambiguous timeout is cleaned up before clean upload.
+        bad_deleted = False
+
+        def corrupt_prior_then_clean(method, url, managed=False, **kwargs):
+            nonlocal bad_deleted
+            if method == "GET" and url.endswith("/files"):
+                return httpx.Response(200, json={"files": [] if bad_deleted else [{"id": "copy-bad"}]})
+            if method == "GET" and "/copy-bad/permissions" in url:
+                return httpx.Response(200, json={"permissions": [{"type": "anyone"}]})
+            if method == "GET" and "/copy-bad" in url:
+                return httpx.Response(200, json={**metadata("copy-bad", "platform-year"), "driveId": "platform-drive",
+                                                   "size": 5, "sha256Checksum": "0" * 64})
+            if method == "PATCH" and "/copy-bad" in url:
+                return httpx.Response(200, json={"trashed": True})
+            if method == "DELETE" and "/copy-bad" in url:
+                bad_deleted = True
+                return httpx.Response(204)
+            return base(method, url, managed=managed, **kwargs)
+
+        self.requests.reset_mock()
+        self.requests.side_effect = corrupt_prior_then_clean
+        self.assertEqual("copy-result", self.drive.stage_copy("op-repair", self.pdf, year=2025))
+        self.assertTrue(bad_deleted)
+        self.assertTrue(any(c.args[0] == "POST" for c in self.requests.call_args_list))
+
+        # 3) HTTP 429 on upload raises MANAGED_UPLOAD_RETRY instead of uncaught JSON error.
+        def throttled_post(method, url, managed=False, **kwargs):
+            if method == "POST":
+                return httpx.Response(429, text="rate limited")
+            return base(method, url, managed=managed, **kwargs)
+
+        self.requests.side_effect = throttled_post
+        with self.assertRaisesRegex(DriveError, "MANAGED_UPLOAD_RETRY"):
+            self.drive.stage_copy("op-429", self.pdf, year=2025)
+
 
 @skipUnless(connection.vendor == "postgresql", "Drive sync requires PostgreSQL")
 class DriveSyncTest(PublicationFixture, TestCase):
@@ -643,3 +770,140 @@ class DriveSyncTest(PublicationFixture, TestCase):
 
             operations.run_retention(cleanup)
             self.assertIsNotNone(one("SELECT deletion_verified_at FROM faheem_mvp.retired_managed_files WHERE provider_id='staged-bad'")["deletion_verified_at"])
+
+    def test_u08_teaching_sync_mode_and_ambiguous_versus_deleted_outcomes(self):
+        from .. import content
+
+        course = one("SELECT course_id FROM faheem_mvp.publication_scopes WHERE id=%s", (self.scope,))["course_id"]
+        insert("faculty_roots", {"id": "u08-teach", "academic_year_id": self.year, "provider_drive_id": _DRIVE,
+                                 "evidence_ref": "u08-ev", "approved_at": now(), "active": True})
+        insert("teaching_roots", {"root_id": "u08-teach", "course_id": course, "category": "lecture", "rights_ref": "u08-rights"})
+
+        # Unapproved/disabled teaching sync mode prevents teaching polling while marks still runs.
+        self.drive.metadata.side_effect = lambda root: metadata(root, None, mime=_FOLDER)
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "official_ingestion": True,
+                                       "content_publication": True, "teaching_sync_mode": "disabled"}):
+            operations.scan()
+        self.assertEqual([call(_ROOT, _DRIVE, None)], self.drive.children.call_args_list)
+
+        # Malformed non-numeric version records DRIVE_METADATA_INCOMPLETE backoff rather than raw crash.
+        self.drive.reset_mock()
+        self.drive.metadata.side_effect = None
+        self.drive.metadata.return_value = self.root_metadata
+        self.drive.children.return_value = {"files": [{**metadata("bad-ver", _ROOT), "version": "not-an-int"}]}
+        operations.scan()
+        self.assertEqual("DRIVE_METADATA_INCOMPLETE", one("""
+            SELECT error_code FROM faheem_mvp.drive_scan_runs WHERE root_id=%s AND state='running'
+        """, (_ROOT,))["error_code"])
+
+        # Teaching file: 403/inaccessible stays 'queued'; confirmed 404/deleted transitions to 'superseded' + 'deleted'.
+        root_row = one("SELECT * FROM faheem_mvp.faculty_roots WHERE id='u08-teach'")
+        df_id = insert("drive_files", {"root_id": "u08-teach", "provider_id": "teach-u08", "scope_id": None,
+                                       "parent_id": "u08-teach", "name": "lec.pdf", "availability": "available"}, returning="id")
+        rev_id = insert("source_revisions", {"file_id": df_id, "digest": digest("t"), "byte_size": 10,
+                                             "snapshot_ref": uuid4()}, returning="id")
+        execute("INSERT INTO faheem_mvp.source_metadata_observations (file_id,provider_version,revision_id,modified_at,created_at,discovery_order) VALUES (%s,1,%s,now(),now(),1)",
+                (df_id, rev_id))
+
+        drive = Mock()
+        drive.metadata.return_value = None
+        drive.is_deleted.return_value = False
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "content_publication": True}):
+            self.assertEqual("queued", content.publish_teaching(drive, root_row, "teach-u08", 1))
+            self.assertEqual("available", one("SELECT availability FROM faheem_mvp.drive_files WHERE id=%s", (df_id,))["availability"])
+
+            drive.is_deleted.return_value = True
+            self.assertEqual("superseded", content.publish_teaching(drive, root_row, "teach-u08", 1))
+            self.assertEqual("deleted", one("SELECT availability FROM faheem_mvp.drive_files WHERE id=%s", (df_id,))["availability"])
+
+    def test_fhm_fr_drv_12_two_drive_reconciliation_orphan_retirement_and_faculty_repair(self):
+        import json
+        from io import StringIO
+        from django.core.management import call_command
+
+        pdf = b"%PDF-1.7-two-drive-reconcile"
+        rev, file_id = self.observe("drv12-src", 1)
+        execute("UPDATE faheem_mvp.source_revisions SET digest=%s,byte_size=%s,snapshot_deleted_at=now() WHERE id=%s",
+                (digest(pdf), len(pdf), rev))
+        execute("DELETE FROM faheem_mvp.managed_copies WHERE revision_id=%s", (rev,))
+        insert("managed_copies", {"revision_id": rev, "provider_id": "copy-broken", "folder_id": "year-2025", "verified_at": now()})
+        job = self.prepare()
+        self.assertEqual("published", self.finish(job, [self.row(1, 91)]))
+
+        flags = {
+            **settings.MVP_CONFIG,
+            "official_ingestion": True,
+            "content_publication": True,
+            "managed_deletion": True,
+            "managed_drive_folder": "managed-root",
+            "managed_marks_year_folders": {"2025": "year-2025"},
+            "managed_drive_acl": ["platform@example.com"],
+        }
+
+        class TwoDriveStub(GoogleDrive):
+            def __init__(self):
+                self.reconcile_faculty = True
+                self.deleted_calls = []
+
+            def metadata(self, fid, managed=False):
+                if fid == "drv12-src":
+                    return {"id": "drv12-src", "parents": [_ROOT], "driveId": _DRIVE,
+                            "mimeType": "application/pdf", "trashed": False}
+                return None
+
+            def bytes(self, fid, managed=False):
+                if fid == "drv12-src" and not managed:
+                    return pdf
+                raise AssertionError(f"Unexpected bytes fetch {fid}")
+
+            def verified_copy(self, fid, expected_digest, size, *, year=None):
+                return False if fid == "copy-broken" else True
+
+            def stage_copy(self, reference, raw_pdf, *, year=None):
+                return "copy-repaired-from-faculty"
+
+            def list_managed_files(self, folder_id):
+                if folder_id == "managed-root":
+                    return {"files": [
+                        {"id": "orphan-snap", "mimeType": "application/pdf", "appProperties": {"snapshot": "abandoned"}},
+                        {"id": "unrelated-doc", "mimeType": "application/pdf", "appProperties": {}},
+                    ]}
+                if folder_id == "year-2025":
+                    return {"files": [
+                        {"id": "copy-repaired-from-faculty", "mimeType": "application/pdf"},
+                        {"id": "orphan-year-file", "mimeType": "application/pdf"},
+                    ]}
+                return {"files": []}
+
+            def delete_managed(self, fid):
+                self.deleted_calls.append(fid)
+                return True
+
+        stub = TwoDriveStub()
+        with self.settings(MVP_CONFIG=flags), patch("apps.mvp.storage.GoogleDrive", return_value=stub):
+            out = StringIO()
+            call_command("mvp", "reconcile-copies", stdout=out)
+            summary = json.loads(out.getvalue())
+            self.assertEqual(1, summary["checked"])
+            self.assertEqual(1, summary["repaired"])
+            self.assertEqual(2, summary["orphans_retired"])
+            self.assertEqual(1, summary["faculty_checked"])
+            self.assertEqual(0, summary["faculty_updated"])
+
+        self.assertEqual("copy-repaired-from-faculty",
+                         one("SELECT provider_id FROM faheem_mvp.managed_copies WHERE revision_id=%s", (rev,))["provider_id"])
+        retired = {row["provider_id"] for row in query("SELECT provider_id FROM faheem_mvp.retired_managed_files")}
+        self.assertEqual({"copy-broken", "orphan-snap", "orphan-year-file"}, retired)
+        self.assertNotIn("unrelated-doc", retired)
+
+        # Confirmed deletion of Faculty Drive source preserves committed grade while updating availability.
+        stub.metadata = lambda fid, managed=False: (
+            {"id": "drv12-src", "parents": [_ROOT], "driveId": _DRIVE, "trashed": True} if fid == "drv12-src" else None
+        )
+        with self.settings(MVP_CONFIG=flags):
+            sec_summary = storage.reconcile_copies(stub)
+            self.assertEqual((1, 1), (sec_summary["faculty_checked"], sec_summary["faculty_updated"]))
+            self.assertEqual("deleted", one("SELECT availability FROM faheem_mvp.drive_files WHERE id=%s", (file_id,))["availability"])
+            self.assertEqual(91, self.grades()[0]["final_mark"])
+            operations.run_retention(stub)
+        self.assertEqual({"copy-broken", "orphan-snap", "orphan-year-file"}, set(stub.deleted_calls))

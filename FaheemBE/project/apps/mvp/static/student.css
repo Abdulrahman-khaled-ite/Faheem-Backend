@@ -125,5 +125,6 @@ code { display: block; overflow-wrap: anywhere; font-size: .85rem; }
 }
 .progress { list-style: none; padding-inline-start: 0; }
 .progress li { margin-block-end: .75rem; }
-.progress-track { background: #e3eae9; height: .55rem; }
-.progress-mark { background: #20605c; height: 100%; }
+.progress-track { background: #e3eae9; height: .55rem; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.progress-mark { background: #20605c; height: 100%; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.progress-chart { display: block; width: 100%; max-width: 40rem; height: auto; margin-block: .75rem 1rem; border: 1px solid #d7e1e0; border-radius: .4rem; background: #fafcfc; -webkit-print-color-adjust: exact; print-color-adjust: exact; }

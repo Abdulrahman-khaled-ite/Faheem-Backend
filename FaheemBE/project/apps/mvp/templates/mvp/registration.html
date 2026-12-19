@@ -16,8 +16,8 @@
                 <input id="search-name" name="name" autocomplete="name" maxlength="150" value="{{ name|default:'' }}" required>
                 <label for="tg-academic-year">سنة بداية العام الأكاديمي</label>
                 <input id="tg-academic-year" name="year" type="number" min="1900" max="2200" value="{{ year|default:'' }}" required>
-                <label for="tg-university-id">الرقم الجامعي (اختياري)</label>
-                <input id="tg-university-id" name="university_id" maxlength="64" dir="ltr" value="{{ university_id|default:'' }}">
+                <label for="tg-university-id">الرقم الجامعي {% if exact_id_required %}(مطلوب){% else %}(اختياري){% endif %}</label>
+                <input id="tg-university-id" name="university_id" maxlength="64" dir="ltr" value="{{ university_id|default:'' }}" {% if exact_id_required %}required{% endif %}>
                 <button class="second" type="submit">البحث عن سجل رسمي قبل إنشاء الحساب</button>
             </form>
         {% endif %}
@@ -30,6 +30,7 @@
             <label for="telegram-password">كلمة المرور</label>
             <input id="telegram-password" name="password" type="password" autocomplete="new-password" minlength="12" maxlength="72" required>
             {% if searched and not options %}<p role="status">لم يُعثر على سجل مطابق. يمكنك المتابعة بسجل مؤقت.</p>{% endif %}
+            {% if candidates_truncated %}<p role="status">تم عرض أعلى {{ candidate_limit }} نتيجة مطابقة؛ أضف الرقم الجامعي لتضييق البحث.</p>{% endif %}
             {% if can_claim %}
                 <input type="hidden" name="default_mode" value="provisional">
                 <fieldset>
@@ -68,8 +69,8 @@
                 {% endif %}
                 <label for="web-academic-year">سنة بداية العام الأكاديمي</label>
                 <input id="web-academic-year" name="year" type="number" min="1900" max="2200" value="{{ year|default:'' }}" required>
-                <label for="web-university-id">الرقم الجامعي (اختياري)</label>
-                <input id="web-university-id" name="university_id" maxlength="64" dir="ltr" value="{{ university_id|default:'' }}">
+                <label for="web-university-id">الرقم الجامعي {% if exact_id_required %}(مطلوب){% else %}(اختياري){% endif %}</label>
+                <input id="web-university-id" name="university_id" maxlength="64" dir="ltr" value="{{ university_id|default:'' }}" {% if exact_id_required %}required{% endif %}>
                 <button class="second" type="submit">البحث عن سجل رسمي قبل إنشاء الحساب</button>
             </form>
         {% endif %}
@@ -84,6 +85,7 @@
             <label for="password">كلمة المرور</label>
             <input id="password" name="password" type="password" autocomplete="new-password" minlength="12" required>
             {% if searched and not options %}<p role="status">لم يُعثر على سجل مطابق. يمكنك المتابعة بسجل مؤقت.</p>{% endif %}
+            {% if candidates_truncated %}<p role="status">تم عرض أعلى {{ candidate_limit }} نتيجة مطابقة؛ أضف الرقم الجامعي لتضييق البحث.</p>{% endif %}
             {% if can_claim %}
                 <input type="hidden" name="default_mode" value="provisional">
                 <fieldset>

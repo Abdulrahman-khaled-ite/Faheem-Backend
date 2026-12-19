@@ -10,7 +10,7 @@ from django.utils.timezone import now
 from google.auth.exceptions import GoogleAuthError
 
 from .drive import GoogleDrive
-from .parser_scope import verified_context
+from .parser_scope import approved_official_components, approved_profile, verified_context
 from .support import (
     Rejected, arabic_key, config, digest, encoded, execute, insert, json_value, one, query, require,
 )
@@ -82,7 +82,36 @@ def _priority(row):
     return row["modified_at"], row["created_at"], row["discovery_order"] or 0
 
 
-def resolve_rows(academic_year, rows):
+def _canonical_components(raw, official_components=None):
+    """Validate, deterministically sort, and optionally filter extracted component scores under U11."""
+    if not raw:
+        return {}, False
+    if not (isinstance(raw, dict) and len(raw) <= 20 and all(
+        isinstance(name, str) and 1 <= len(name.strip()) <= 60 and type(value) is int and 0 <= value <= 100
+        for name, value in raw.items()
+    )):
+        return {}, False
+    sorted_items = sorted((name.strip(), value) for name, value in raw.items())
+    if official_components is None:
+        return dict(sorted_items), False
+    kept = {name: value for name, value in sorted_items if name.lower() in official_components}
+    return kept, len(kept) < len(sorted_items)
+
+
+_ROW_REASON_CODES = {
+    "blank": "ROW_BLANK",
+    "unreadable": "ROW_UNREADABLE",
+    "absent": "ROW_ABSENT",
+    "conflict": "ROW_CONFLICT",
+    "unknown_exam_number": "UNKNOWN_EXAM_NUMBER",
+    "identity_mismatch": "IDENTITY_MISMATCH",
+    "identity_conflict": "IDENTITY_CONFLICT",
+    "invalid_identity": "INVALID_IDENTITY",
+    "duplicate": "DUPLICATE_ROW",
+}
+
+
+def resolve_rows(academic_year, rows, *, official_components=None):
     identities = {row["exam_number"]: row for row in query("""
         SELECT i.exam_number,i.academic_record_id,COALESCE(i.roster_name_key,r.normalized_name) AS normalized_name
         FROM faheem_mvp.yearly_exam_identities i
@@ -97,7 +126,8 @@ def resolve_rows(academic_year, rows):
                 and re.fullmatch(r"page:[1-9][0-9]{0,2}/row:[1-9][0-9]{0,2}", row["row_ref"])
                 and row["row_ref"] not in dispositions, 422, "INVALID_ROW_REFERENCE")
         ref = row["row_ref"]
-        evidence = {"evidence_key": ref, "row_ref": ref, "disposition": "invalid_identity"}
+        evidence = {"evidence_key": ref, "row_ref": ref, "disposition": "invalid_identity",
+                    "reason_code": "INVALID_IDENTITY"}
         dispositions[ref] = evidence
         exam, name = row.get("exam_number"), row.get("raw_name")
         if not isinstance(exam, str) or not re.fullmatch(r"[0-9]{1,32}", exam) or not isinstance(name, str):
@@ -105,30 +135,33 @@ def resolve_rows(academic_year, rows):
         identity = identities.get(exam)
         if not identity:
             evidence["disposition"] = "unknown_exam_number"
+            evidence["reason_code"] = "UNKNOWN_EXAM_NUMBER"
             continue
         record = identity["academic_record_id"]
         evidence["academic_record_id"] = record
         if not 1 <= len(name) <= 250 or arabic_key(name) != identity["normalized_name"]:
             unsafe.add(record)
             evidence["disposition"] = "identity_mismatch"
+            evidence["reason_code"] = "IDENTITY_MISMATCH"
             continue
         state, mark = row.get("state"), row.get("mark")
         if not ((state == "valid" and type(mark) is int and 0 <= mark <= 100)
                 or (mark is None and state in ("blank", "unreadable", "absent", "conflict"))):
             state, mark = "unreadable", None
-        components = row.get("components") or {}
-        if not (isinstance(components, dict) and len(components) <= 20 and all(
-            len(name) <= 60 and type(value) is int and 0 <= value <= 100
-            for name, value in components.items()
-        )):
-            components = {}
+        components, had_ignored = _canonical_components(row.get("components"), official_components)
         evidence["disposition"] = state
+        evidence["reason_code"] = (
+            _ROW_REASON_CODES.get(state)
+            if mark is None
+            else ("UNAPPROVED_COMPONENT_FILTERED" if had_ignored else None)
+        )
         grouped[record].append((mark, state if mark is None else None, components if mark is not None else {}, ref))
     resolved = {}
     for record, duplicates in grouped.items():
         if record in unsafe:
             for *_, ref in duplicates:
                 dispositions[ref]["disposition"] = "identity_conflict"
+                dispositions[ref]["reason_code"] = "IDENTITY_CONFLICT"
             continue
         duplicates.sort(key=lambda row: tuple(int(item) for item in re.findall(r"[0-9]+", row[3])))
         mark, reason, components, ref = duplicates[0]
@@ -136,20 +169,27 @@ def resolve_rows(academic_year, rows):
             mark, reason, components = None, "conflict", {}
             for *_, row_ref in duplicates:
                 dispositions[row_ref]["disposition"] = "conflict"
+                dispositions[row_ref]["reason_code"] = "ROW_CONFLICT"
         else:
             for *_, row_ref in duplicates[1:]:
                 dispositions[row_ref]["disposition"] = "duplicate"
+                dispositions[row_ref]["reason_code"] = "DUPLICATE_ROW"
         resolved[record] = (mark, reason, components, ref)
     return resolved, dispositions
 
 
 def store_row_evidence(job_id, attempt, evidence):
+    ordered = sorted(evidence, key=lambda item: item["evidence_key"])
     execute("""
         INSERT INTO faheem_mvp.processing_row_evidence
-            (job_id,attempt,evidence_key,row_ref,academic_record_id,disposition,retained_revision_id)
-        SELECT %s,%s,e.* FROM jsonb_to_recordset(%s) AS e(evidence_key text,row_ref text,
-            academic_record_id bigint,disposition text,retained_revision_id bigint)
-    """, (job_id, attempt, json_value(evidence)))
+            (job_id,attempt,evidence_key,row_ref,academic_record_id,disposition,
+             retained_revision_id,reason_code,retained_row_ref,retained_publication_version)
+        SELECT %s,%s,e.* FROM jsonb_to_recordset(%s) AS e(
+            evidence_key text,row_ref text,academic_record_id bigint,disposition text,
+            retained_revision_id bigint,reason_code text,retained_row_ref text,
+            retained_publication_version bigint
+        )
+    """, (job_id, attempt, json_value(ordered)))
 
 
 def _effective_fingerprint(grades):
@@ -281,6 +321,8 @@ def publish_marks(job_id, attempt, manifest, manifest_digest):
     if not context_valid:
         return terminal("blocked", "DOCUMENT_CONTEXT_INVALID", doc_payload or None)
     layout_id = manifest.get("layout_id")
+    profile_schema, _ = approved_profile(job)
+    official_components = approved_official_components(profile_schema, layout_id)
     if not one("SELECT 1 FROM faheem_mvp.managed_copies WHERE revision_id=%s AND revoked_at IS NULL", (job["revision_id"],)):
         return "waiting_source"
     rows = manifest.get("rows")
@@ -289,7 +331,9 @@ def publish_marks(job_id, attempt, manifest, manifest_digest):
     intent_savepoint = transaction.savepoint()
     try:
         _apply_identity_intents(scope, job, rows)
-        candidates, dispositions = resolve_rows(scope["academic_year_id"], rows)
+        candidates, dispositions = resolve_rows(
+            scope["academic_year_id"], rows, official_components=official_components,
+        )
     except Rejected as error:
         transaction.savepoint_rollback(intent_savepoint)
         return terminal("blocked", error.code, doc_payload or None)
@@ -298,28 +342,52 @@ def publish_marks(job_id, attempt, manifest, manifest_digest):
     previous = {row["academic_record_id"]: row for row in query(
         "SELECT * FROM faheem_mvp.current_grades WHERE scope_id=%s", (scope_id,))}
     changed = {}
-    for record, (mark, reason, components, ref) in candidates.items():
+    for record, (mark, reason, components, ref) in sorted(candidates.items()):
         prior = previous.get(record)
+        row_evidence = dispositions[ref]
         if prior and mark is None:
             continue
         if prior and mark == prior["final_mark"]:
-            merged = prior["components"] | components
-            if not config("component_only_updates") or merged == prior["components"]:
-                dispositions[ref]["disposition"] = "unchanged"
+            prior_components = {
+                k.strip(): v for k, v in sorted((prior["components"] or {}).items())
+                if isinstance(k, str) and k.strip()
+            }
+            if official_components is not None:
+                prior_components = {k: v for k, v in prior_components.items() if k.lower() in official_components}
+            merged = dict(sorted((prior_components | components).items()))
+            if not config("component_only_updates") or merged == prior_components:
+                row_evidence["disposition"] = "unchanged"
+                if not config("component_only_updates") and merged != prior_components:
+                    row_evidence["reason_code"] = "SAME_FINAL_COMPONENT_DISABLED"
+                elif row_evidence.get("reason_code") == "UNAPPROVED_COMPONENT_FILTERED":
+                    row_evidence["reason_code"] = "SAME_FINAL_COMPONENT_UNAPPROVED"
+                else:
+                    row_evidence["reason_code"] = "SAME_FINAL_NO_CHANGE"
                 continue
             components = merged
         if reliable:
-            changed[record] = (mark, reason, components, ref)
-            dispositions[ref]["disposition"] = "applied"
-    for record, prior in previous.items():
+            changed[record] = (mark, reason, dict(sorted(components.items())), ref)
+            row_evidence["disposition"] = "applied"
+            if prior and mark == prior["final_mark"]:
+                row_evidence["reason_code"] = "SAME_FINAL_COMPONENT_UPDATED"
+    for record, prior in sorted(previous.items()):
         candidate = candidates.get(record)
         if record in changed or (candidate and candidate[0] is not None):
             continue
         key = f"record:{record}"
         dispositions[key] = {
-            "evidence_key": key, "row_ref": candidate[3] if candidate else None, "academic_record_id": record,
+            "evidence_key": key,
+            "row_ref": candidate[3] if candidate else None,
+            "academic_record_id": record,
             "disposition": "fallback_" + candidate[1] if candidate else "fallback_omitted_or_unmatched",
             "retained_revision_id": prior["source_revision_id"],
+            "retained_row_ref": prior["source_row_ref"],
+            "retained_publication_version": prior["publication_version"],
+            "reason_code": (
+                "ZERO_RELIABLE_ROWS"
+                if reliable == 0
+                else (f"ROW_{candidate[1].upper()}" if candidate else "OMITTED_OR_UNMATCHED")
+            ),
         }
     if reliable == 0 or not changed:
         transaction.savepoint_rollback(intent_savepoint)
@@ -353,9 +421,9 @@ def publish_marks(job_id, attempt, manifest, manifest_digest):
         "fingerprint": fingerprint, "committed_at": committed_at,
     })
     grade_rows = [
-        {"record_id": record, "mark": mark, "reason": reason, "components": components, "row_ref": ref,
-         "evidence_digest": digest(encoded([manifest["profile_id"], ref, manifest_digest]))}
-        for record, (mark, reason, components, ref) in changed.items()
+        {"record_id": record, "mark": mark, "reason": reason, "components": dict(sorted(components.items())),
+         "row_ref": ref, "evidence_digest": digest(encoded([manifest["profile_id"], ref, manifest_digest]))}
+        for record, (mark, reason, components, ref) in sorted(changed.items())
     ]
     execute("""
         INSERT INTO faheem_mvp.current_grades (scope_id, academic_record_id, publication_version, final_mark,
@@ -386,7 +454,15 @@ def publish_marks(job_id, attempt, manifest, manifest_digest):
     return terminal("published", "EFFECTIVE_SET_CHANGED", summary)
 
 
-def _marks_source_copy(account, scope_id):
+_MARKS_SOURCE_POLICIES = {"enrolled_or_graded", "linked_faculty"}
+
+
+def marks_source_policy():
+    raw = (config("marks_source_disclosure") or "").strip().lower()
+    return raw if raw in _MARKS_SOURCE_POLICIES else ""
+
+
+def _marks_source_copy(account, scope_id, policy="enrolled_or_graded"):
     from .identity import student_query
 
     rows = student_query("""
@@ -398,10 +474,12 @@ def _marks_source_copy(account, scope_id):
               AND l.ended_at IS NULL AND r.provenance='faculty' AND r.replaced_by IS NULL
         )
         SELECT (SELECT id FROM linked) AS record_id,
-               EXISTS (SELECT 1 FROM faheem_mvp.current_grades g
-                       WHERE g.scope_id=%s AND g.academic_record_id=(SELECT id FROM linked))
-               OR EXISTS (SELECT 1 FROM faheem_mvp.assessment_enrollments e
-                          WHERE e.scope_id=%s AND e.academic_record_id=(SELECT id FROM linked)) AS authorized,
+               CASE WHEN %s='linked_faculty' THEN (SELECT id FROM linked) IS NOT NULL
+                    ELSE EXISTS (SELECT 1 FROM faheem_mvp.current_grades g
+                                 WHERE g.scope_id=%s AND g.academic_record_id=(SELECT id FROM linked))
+                         OR EXISTS (SELECT 1 FROM faheem_mvp.assessment_enrollments e
+                                    WHERE e.scope_id=%s AND e.academic_record_id=(SELECT id FROM linked))
+               END AS authorized,
                s.state AS scope_state, m.id AS copy_id, m.provider_id, m.revoked_at,
                r.digest, r.byte_size, y.start_year
         FROM faheem_mvp.publication_scopes s
@@ -410,7 +488,7 @@ def _marks_source_copy(account, scope_id):
         LEFT JOIN faheem_mvp.source_revisions r ON r.id=o.revision_id
         LEFT JOIN faheem_mvp.managed_copies m ON m.revision_id=r.id
         WHERE s.id=%s
-    """, (scope_id, scope_id, scope_id), account=account)
+    """, (policy, scope_id, scope_id, scope_id), account=account)
     row = rows[0] if rows else None
     require(row, 404)
     require(row["record_id"] is not None and row["authorized"], 403, "MARKS_SOURCE_FORBIDDEN")
@@ -420,9 +498,12 @@ def _marks_source_copy(account, scope_id):
 
 def download_marks_source(account, scope_id, drive=None):
     """Serve the verified current managed copy of a published marks scope under U05 disclosure policy."""
+    from .identity import audit
+
     require(config("academic_reads"), 503)
-    require(bool(config("marks_source_disclosure")), 403, "MARKS_SOURCE_DISCLOSURE_DISABLED")
-    copy = _marks_source_copy(account, scope_id)
+    policy = marks_source_policy()
+    require(policy, 403, "MARKS_SOURCE_DISCLOSURE_DISABLED")
+    copy = _marks_source_copy(account, scope_id, policy=policy)
     drive = drive or GoogleDrive(budget_seconds=20)
     provider, checksum, size, year = copy["provider_id"], copy["digest"], copy["byte_size"], copy["start_year"]
     body = None
@@ -431,7 +512,7 @@ def download_marks_source(account, scope_id, drive=None):
             body = drive.bytes(provider, managed=True)
     except (GoogleAuthError, OSError, RuntimeError, ValueError, httpx.HTTPError):
         pass
-    current = _marks_source_copy(account, scope_id)
+    current = _marks_source_copy(account, scope_id, policy=policy)
     require((provider, checksum, size) == (current["provider_id"], current["digest"], current["byte_size"]),
             503, "MANAGED_COPY_UNAVAILABLE")
     if body is None or len(body) != size or not hmac.compare_digest(checksum, digest(body)):
@@ -439,4 +520,5 @@ def download_marks_source(account, scope_id, drive=None):
             "code": "MANAGED_COPY_UNAVAILABLE", "operation_id": copy["copy_id"],
         }, now() + timedelta(minutes=config("alert_window_minutes")))
         raise Rejected(503, "MANAGED_COPY_UNAVAILABLE")
+    audit("marks_source_pdf_downloaded", account, scope_id, policy)
     return body

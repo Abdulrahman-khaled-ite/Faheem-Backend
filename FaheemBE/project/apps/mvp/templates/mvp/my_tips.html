@@ -20,6 +20,7 @@
 {% for tip in tips %}
     <section class="sheet">
         <h2>{{ tip.title }}</h2>
+        <p><small>{{ tip.course_name }}{% if tip.academic_year %} · <bdi>{{ tip.academic_year }}</bdi>{% endif %}</small></p>
         {% if tip.state == 'draft' or tip.state == 'rejected' %}
             <form method="post" action="{% url 'student_change_tip' tip.id %}">
                 {% csrf_token %}

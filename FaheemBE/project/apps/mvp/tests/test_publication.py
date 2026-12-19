@@ -428,6 +428,12 @@ class OfficialMarksTest(PublicationFixture, TestCase):
             self.assertEqual(403, self.client.get(api_url, HTTP_AUTHORIZATION=f"Bearer {tok1}").status_code)
             self.assertEqual(403, self.client.get(web_url).status_code)
             self.assertEqual(83, self.client.get("/api/v1/student/results", HTTP_AUTHORIZATION=f"Bearer {tok1}").json()["attempts"][0]["final_mark"])
+            self.assertNotIn(web_url, self.client.get(f"/report/{self.scope}").content.decode())
+
+        for disabled_val in ("disabled", "none", "admin_only", "false"):
+            with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "academic_reads": True,
+                                           "marks_source_disclosure": disabled_val}):
+                self.assertEqual(403, self.client.get(api_url, HTTP_AUTHORIZATION=f"Bearer {tok1}").status_code)
 
         drive = Mock()
         drive.verified_copy.return_value = True
@@ -440,6 +446,20 @@ class OfficialMarksTest(PublicationFixture, TestCase):
             self.assertEqual(200, ok_api.status_code)
             self.assertEqual(body, ok_api.content)
             self.assertEqual(body, self.client.get(web_url).content)
+            self.assertIn(web_url, self.client.get(f"/report/{self.scope}").content.decode())
+            self.assertIsNotNone(one("SELECT 1 FROM faheem_mvp.security_audit WHERE action='marks_source_pdf_downloaded' AND actor_id=%s", (acc1,)))
+
+            # linked_faculty policy authorizes acc2 (verified faculty link) while keeping provisional accounts blocked.
+            acc3 = insert("student_accounts", {"phone": "0912345683", "display_name": "Provisional",
+                                               "phone_evidence_ref": "proof-3", "password_hash": "unused"}, returning="id")
+            prov_rec = insert("academic_records", {"official_name": "Provisional", "normalized_name": "provisional",
+                                                   "provenance": "user_submitted"}, returning="id")
+            insert("academic_account_links", {"account_id": acc3, "academic_record_id": prov_rec, "evidence_ref": "self-declaration"})
+            tok3 = identity._new_session(acc3)
+            with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "academic_reads": True,
+                                           "marks_source_disclosure": "linked_faculty"}):
+                self.assertEqual(200, self.client.get(api_url, HTTP_AUTHORIZATION=f"Bearer {tok2}").status_code)
+                self.assertEqual(403, self.client.get(api_url, HTTP_AUTHORIZATION=f"Bearer {tok3}").status_code)
 
             drive.verified_copy.return_value = False
             outage = self.client.get(api_url, HTTP_AUTHORIZATION=f"Bearer {tok1}")
@@ -467,6 +487,153 @@ class OfficialMarksTest(PublicationFixture, TestCase):
         execute("UPDATE faheem_mvp.drive_files SET availability='deleted' WHERE provider_id='comp-recovered'")
         self.assertTrue(_known_candidates_unchanged(drive, job, file_win))
 
+    def test_u09_register_profile_validates_geometry_components_ocr_blocks_and_dry_run(self):
+        import json
+        from io import StringIO
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+
+        base_schema = {
+            "study_year": 1,
+            "context": {
+                "course": {"text": self.context["course"], "rect": [15, 8, 150, 24]},
+                "calendar_year": {"text": self.context["calendar_year"], "rect": [15, 28, 150, 44]},
+                "session": {"text": self.context["session"], "rect": [15, 48, 150, 64]},
+                "final_column": {"text": self.context["final_column"], "rect": [295, 68, 373, 84]},
+            },
+            "body": [20, 90, 450, 150],
+            "row_height": 30,
+            "columns": {"exam_number": [20, 100], "name": [105, 295], "final": [300, 370], "written": [375, 445]},
+            "allowed_components": ["written"],
+            "absence_labels": ["غائب"],
+            "headers": {"exam_number": "الامتحاني", "name": "الاسم", "final": "النهائية"},
+        }
+        with self.assertRaisesRegex(Exception, "UNSUPPORTED_CORPUS_MODE"):
+            register_profile({"profile_id": "u09-ocr", "scope_id": self.scope, "evidence_ref": "u09",
+                              "schema": {**base_schema, "ocr": True}})
+        with self.assertRaisesRegex(Exception, "PARSER_COMPONENT_NOT_ALLOWED"):
+            register_profile({"profile_id": "u09-bad-comp", "scope_id": self.scope, "evidence_ref": "u09",
+                              "schema": {**base_schema, "allowed_components": ["lab"]}})
+        bad_align = {**base_schema, "columns": {**base_schema["columns"], "final": [400, 445], "written": [375, 395]}}
+        with self.assertRaisesRegex(Exception, "PARSER_GEOMETRY_INVALID"):
+            register_profile({"profile_id": "u09-misalign", "scope_id": self.scope, "evidence_ref": "u09", "schema": bad_align})
+
+        payload = {"profile_id": "u09-valid-geom", "scope_id": self.scope, "evidence_ref": "u09-approved", "schema": base_schema}
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "u09-profile.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            dry_out = StringIO()
+            call_command("mvp", "register-profile", str(path), "--dry-run", stdout=dry_out)
+            self.assertEqual({"dry_run": True, "profile_id": "u09-valid-geom", "scope_id": self.scope, "layouts": 1, "bound_now": True},
+                             json.loads(dry_out.getvalue()))
+            self.assertIsNone(one("SELECT id FROM faheem_mvp.parser_profiles WHERE id='u09-valid-geom'"))
+
+            call_command("mvp", "register-profile", str(path), stdout=StringIO())
+            self.assertIsNotNone(one("SELECT id FROM faheem_mvp.parser_profiles WHERE id='u09-valid-geom'"))
+            path.write_text(json.dumps({**payload, "schema": {**base_schema, "row_height": 15}}), encoding="utf-8")
+            with self.assertRaisesMessage(CommandError, "PARSER_PROFILE_IMMUTABLE"):
+                call_command("mvp", "register-profile", str(path), stdout=StringIO())
+
+    def test_u11_official_effect_components_filter_and_canonicalize_same_final_changes(self):
+        schema_bad = {
+            "context": {key: {"text": value} for key, value in self.context.items()},
+            "allowed_components": ["written"],
+            "official_effect_components": ["lab"],
+        }
+        with self.assertRaisesRegex(Exception, "PARSER_COMPONENT_NOT_ALLOWED"):
+            register_profile({"profile_id": "u11-bad-official", "scope_id": self.scope,
+                              "evidence_ref": "u11", "schema": schema_bad})
+
+        self.observe("u11-base", 1)
+        cfg = {**settings.MVP_CONFIG, "official_effect_components": ["lab", "written"]}
+        with self.settings(MVP_CONFIG=cfg):
+            self.assertEqual("published", self.finish(self.prepare(), [
+                self.row(1, 75, {"written": 25, "lab": 20, "notes": 5}),
+            ]))
+        grade = self.grades()[0]
+        self.assertEqual(["lab", "written"], list(grade["components"].keys()))
+        self.assertEqual({"lab": 20, "written": 25}, grade["components"])
+
+        # Same-final change touching only unapproved auxiliary component produces no new version (Q185).
+        self.observe("u11-unapproved", 2)
+        noop_job = self.prepare()
+        with self.settings(MVP_CONFIG=cfg):
+            self.assertEqual("no_change", self.finish(noop_job, [
+                self.row(1, 75, {"written": 25, "notes": 99}),
+            ]))
+        self.assertEqual(1, one("SELECT version FROM faheem_mvp.publication_scopes WHERE id=%s", (self.scope,))["version"])
+        self.assertEqual(1, self.events("MarksPublicationCommitted"))
+        noop_ev = one("SELECT disposition,reason_code FROM faheem_mvp.processing_row_evidence WHERE job_id=%s",
+                      (noop_job["id"],))
+        self.assertEqual(("unchanged", "SAME_FINAL_COMPONENT_UNAPPROVED"), (noop_ev["disposition"], noop_ev["reason_code"]))
+
+        # Same-final change with component_only_updates=False is preserved as disabled no-op reason.
+        self.observe("u11-disabled", 3)
+        disabled_job = self.prepare()
+        with self.settings(MVP_CONFIG={**cfg, "component_only_updates": False}):
+            self.assertEqual("no_change", self.finish(disabled_job, [
+                self.row(1, 75, {"written": 30}),
+            ]))
+        disabled_ev = one("SELECT disposition,reason_code FROM faheem_mvp.processing_row_evidence WHERE job_id=%s",
+                          (disabled_job["id"],))
+        self.assertEqual(("unchanged", "SAME_FINAL_COMPONENT_DISABLED"), (disabled_ev["disposition"], disabled_ev["reason_code"]))
+
+        # Approved component update on same final commits canonical sorted official keys only.
+        self.observe("u11-approved", 4)
+        updated_job = self.prepare()
+        with self.settings(MVP_CONFIG=cfg):
+            self.assertEqual("published", self.finish(updated_job, [
+                self.row(1, 75, {"written": 30, "notes": 88}),
+            ]))
+        updated_grade = self.grades()[0]
+        self.assertEqual(["lab", "written"], list(updated_grade["components"].keys()))
+        self.assertEqual({"lab": 20, "written": 30}, updated_grade["components"])
+        updated_ev = one("SELECT disposition,reason_code FROM faheem_mvp.processing_row_evidence WHERE job_id=%s",
+                         (updated_job["id"],))
+        self.assertEqual(("applied", "SAME_FINAL_COMPONENT_UPDATED"), (updated_ev["disposition"], updated_ev["reason_code"]))
+
+    def test_u11_durable_fallback_evidence_survives_artifact_and_snapshot_expiry(self):
+        rev1, _ = self.observe("u11-v1", 1)
+        self.assertEqual("published", self.finish(self.prepare(), [
+            self.row(1, 75), self.row(2, 80), self.row(3, 90),
+        ]))
+        self.observe("u11-v2", 2)
+        corr_job = self.prepare()
+        with TemporaryDirectory() as tmp:
+            with override_settings(MVP_PRIVATE_ROOT=Path(tmp)):
+                temp_digest = digest("expired-manifest-blob")
+                temp_path = artifact_path(corr_job["id"], corr_job["attempt"], temp_digest)
+                temp_path.parent.mkdir(parents=True, exist_ok=True)
+                temp_path.write_bytes(b"sealed-temp-artifact")
+                insert("processing_artifacts", {
+                    "job_id": corr_job["id"], "attempt": corr_job["attempt"],
+                    "digest": temp_digest, "source_digest": digest("u11-v2"),
+                    "schema_version": "1.0", "expires_at": now(),
+                })
+                self.assertEqual("published", self.finish(corr_job, [
+                    self.row(1, 76), self.row(2, None),
+                ]))
+                self.assertTrue(temp_path.exists())
+                operations.run_retention(Mock())
+                self.assertFalse(temp_path.exists())
+        evidence = operations.export_processing_evidence(corr_job["id"])
+        by_key = {row["evidence_key"]: row for row in evidence["durable_evidence"]}
+        rec2 = by_key[f"record:{self.records[2]}"]
+        rec3 = by_key[f"record:{self.records[3]}"]
+        self.assertEqual(("fallback_blank", "ROW_BLANK", rev1, "page:1/row:2", 1), (
+            rec2["disposition"], rec2["reason_code"], rec2["retained_revision_id"],
+            rec2["retained_row_ref"], rec2["retained_publication_version"],
+        ))
+        self.assertEqual(("fallback_omitted_or_unmatched", "OMITTED_OR_UNMATCHED", rev1, "page:1/row:3", 1), (
+            rec3["disposition"], rec3["reason_code"], rec3["retained_revision_id"],
+            rec3["retained_row_ref"], rec3["retained_publication_version"],
+        ))
+        serialized = encoded(evidence)
+        self.assertNotIn("طالب 2", serialized)
+        self.assertNotIn("final_mark", serialized)
+        self.assertNotIn("academic_record_id", serialized)
+
+
 
 @skipUnless(connection.vendor == "postgresql", "Publication row locks require PostgreSQL")
 class ConcurrentPublicationTest(PublicationFixture, TransactionTestCase):
@@ -490,4 +657,10 @@ class ConcurrentPublicationTest(PublicationFixture, TransactionTestCase):
         self.assertEqual(1, self.events("MarksPublicationCommitted"))
         self.assertEqual(75, self.grades()[0]["final_mark"])
         self.assertEqual(1, one("SELECT count(*) AS total FROM faheem_mvp.publication_versions WHERE scope_id=%s", (self.scope,))["total"])
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "checkpoint_key": "synthetic-checkpoint-key-for-u11-test"}):
+            cp12 = operations.checkpoint()
+            self.assertEqual(12, cp12["version"])
+            self.assertTrue(operations.verify_checkpoint(cp12))
+            execute("UPDATE faheem_mvp.processing_row_evidence SET reason_code='U11_TAMPERED' WHERE job_id=%s", (job["id"],))
+            self.assertFalse(operations.verify_checkpoint(cp12))
         execute("TRUNCATE faheem_mvp.academic_years, faheem_mvp.courses, faheem_mvp.parser_profiles, faheem_mvp.academic_records, faheem_mvp.outbox_events CASCADE")

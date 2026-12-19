@@ -171,8 +171,8 @@ MVP_CONFIG.update({
         'ranking_ties', 'faculty_drive_credentials', 'managed_drive_credentials', 'managed_drive_folder',
         'ingestion_token', 'phone_verifier_url', 'phone_verifier_token', 'phone_verifier_approval',
         'pdf_renderer', 'checkpoint_key', 'claim_candidate_approval', 'record_directory_approval',
-        'guide_model_version', 'guide_model_approval', 'marks_source_disclosure',
-        'telegram_polling_token',
+        'visitor_directory_approval', 'lost_chat_recovery_approval', 'guide_model_version',
+        'guide_model_approval', 'marks_source_disclosure', 'telegram_polling_token',
     )
 })
 
@@ -189,16 +189,34 @@ MVP_CONFIG.update({
     'ingestion_url': env('FAHEEM_INGESTION_URL', default='http://ingestion:8080'),
     'software_hosts': env.list('FAHEEM_SOFTWARE_HOSTS', default=[]),
     'managed_drive_acl': env.list('FAHEEM_MANAGED_DRIVE_ACL', default=[]),
+    'identity_evidence_sources': env.list('FAHEEM_IDENTITY_EVIDENCE_SOURCES', default=[]),
+    'official_effect_components': env.list('FAHEEM_OFFICIAL_EFFECT_COMPONENTS', default=[]),
+    'ranking_boards': env.list('FAHEEM_RANKING_BOARDS', default=['overall', 'study_year', 'department', 'course']),
+    'ranking_top_limit': max(1, min(200, env.int('FAHEEM_RANKING_TOP_LIMIT', default=50))),
+    'ranking_department_years': [
+        int(y) for y in env.list('FAHEEM_RANKING_DEPARTMENT_YEARS', default=['4', '5'])
+        if str(y).strip().isdigit() and 1 <= int(str(y).strip()) <= 5
+    ],
+    'ranking_disclosure': env('FAHEEM_RANKING_DISCLOSURE', default='pseudonymous').strip().lower(),
+    'report_institution_label': env('FAHEEM_REPORT_INSTITUTION_LABEL', default='فهيم · كلية الهندسة المعلوماتية').strip(),
+    'report_notice_label': env('FAHEEM_REPORT_NOTICE_LABEL', default='إشعار نتيجة').strip(),
+    'report_transcript_label': env('FAHEEM_REPORT_TRANSCRIPT_LABEL', default='كشف العلامات').strip(),
+    'report_footnote_label': env(
+        'FAHEEM_REPORT_FOOTNOTE_LABEL',
+        default='وثيقة إلكترونية صادرة عن منصة فهيم استناداً إلى المنشورات الرسمية المعتمدة.',
+    ).strip(),
     'managed_marks_year_folders': env.json('FAHEEM_MANAGED_MARKS_YEAR_FOLDERS', default={}),
     'open_academic_year': env.int('FAHEEM_OPEN_ACADEMIC_YEAR', default=0),
     'poll_interval_minutes': env.int('FAHEEM_POLL_INTERVAL_MINUTES', default=5),
+    'teaching_sync_mode': env('FAHEEM_TEACHING_SYNC_MODE', default='polling').strip().lower(),
     'ops_outbox_lag_seconds': max(0, env.int('FAHEEM_OPS_OUTBOX_LAG_SECONDS', default=900)),
     'ops_projection_lag_seconds': max(0, env.int('FAHEEM_OPS_PROJECTION_LAG_SECONDS', default=900)),
     'telemetry_sample_every': max(1, env.int('FAHEEM_TELEMETRY_SAMPLE_EVERY', default=10)),
     'student_ip_limit': max(1, env.int('FAHEEM_STUDENT_IP_LIMIT', default=60)),
     'guide_daily_budget': env.int('FAHEEM_GUIDE_DAILY_BUDGET', default=50),
-    'session_idle_minutes': env.int('FAHEEM_SESSION_IDLE_MINUTES', default=30),
-    'session_hours': env.int('FAHEEM_SESSION_HOURS', default=12),
+    'session_idle_minutes': max(1, min(1440, env.int('FAHEEM_SESSION_IDLE_MINUTES', default=30))),
+    'session_hours': max(1, min(168, env.int('FAHEEM_SESSION_HOURS', default=12))),
+    'challenge_ttl_minutes': max(1, min(60, env.int('FAHEEM_CHALLENGE_TTL_MINUTES', default=10))),
     'phone_proof_attempts': max(1, min(10, env.int('FAHEEM_PHONE_PROOF_ATTEMPTS', default=5))),
     'login_phone_limit': max(1, env.int('FAHEEM_LOGIN_PHONE_LIMIT', default=8)),
     'claim_candidate_limit': max(1, min(50, env.int('FAHEEM_CLAIM_CANDIDATE_LIMIT', default=15))),

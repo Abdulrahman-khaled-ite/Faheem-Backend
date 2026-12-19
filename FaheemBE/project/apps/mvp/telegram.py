@@ -14,7 +14,7 @@ from django.utils.timezone import localtime, now
 
 from . import academic, admin_access, content, identity, identity_repair, operations, reference, reports
 from .http import rate_limit
-from .support import Rejected, config, digest, encoded, execute, insert, one, query, recovery_held, require, seal, unseal
+from .support import Rejected, config, digest, encoded, execute, insert, is_policy_approved, one, query, recovery_held, require, seal, unseal
 
 
 @dataclass(frozen=True)
@@ -521,10 +521,13 @@ def _student_command(actor, name, argument):
             bars = ["تطوّر النتائج · متوسط أحدث علامة رقمية لكل مقرر"]
             for row in result["progress"]:
                 filled = round(float(row["mean"]) / 10)
-                extra = f" · المقررات {row['courses']}"
+                extra = f" · أعلى {row['highest']} · أدنى {row['lowest']} · المقررات {row['courses']}"
+                if row.get("passed_courses") is not None:
+                    extra += f" · ناجح {row['passed_courses']}"
                 if row.get("carried_courses") is not None:
                     extra += f" · محمول {row['carried_courses']}"
-                bars.append(f"{row['year']} · {academic.format_percentage(row['mean'])}{extra}\n"
+                delta = f" ({row['delta']}%)" if row.get("delta") is not None else ""
+                bars.append(f"{row['year']} · {academic.format_percentage(row['mean'])}{delta}{extra}\n"
                             + "■" * filled + "□" * (10 - filled))
             return _page_lines(bars, page, name, "لا توجد علامات رقمية منشورة.") if len(bars) > 1 else "لا توجد علامات رقمية منشورة."
         if name == "/report":
@@ -555,8 +558,13 @@ def _student_command(actor, name, argument):
     if name in {"/zanqa", "/software"}:
         return _student_resources(name, argument, origin)
     if name == "/tips":
-        return "\n\n".join(" · ".join(filter(None, (row["title"], row["academic_year"]))) + f"\n{row['body']}"
-                           for row in content.published_tips(_id(argument))[:2]) or "لا توجد نصائح لهذا المقرر."
+        args, page = _page_argument(argument)
+        course_id = _id(identity.digits(args))
+        entries = (
+            " · ".join(filter(None, (row["title"], row["academic_year"]))) + f"\n{row['body']}"
+            for row in content.published_tips(course_id)
+        )
+        return _page_lines(entries, page, f"{name} {course_id}", "لا توجد نصائح لهذا المقرر.")
     if name == "/tip_draft":
         course, second, rest = _split(argument, 3)
         if re.fullmatch(r"[0-9]{4}", second):
@@ -591,19 +599,23 @@ def _student_command(actor, name, argument):
         content.submit_tip(account, _uuid(argument))
         return "أُرسلت النصيحة للمراجعة."
     if name == "/my_tips":
-        return "\n".join(f"{row['state']} · {row['id']} · {row['title']}"
-                         for row in content.owned_tips(account)[:15]) or "لا توجد مسودات أو طلبات."
+        args, page = _page_argument(argument)
+        require(not args, 422)
+        entries = (
+            " · ".join(filter(None, (row["state"], row.get("course_name"), row.get("academic_year"), row["id"], row["title"])))
+            for row in content.owned_tips(account)
+        )
+        return _page_lines(entries, page, name, "لا توجد مسودات أو طلبات.")
     if name == "/rankings":
         args, page = _page_argument(argument)
         scope, key = _split(args, 2)
         board = academic.ranking_board(scope or "overall", key)
-        labels = {"overall": "الترتيب العام", "study_year": "ترتيب السنة الدراسية",
-                  "department": "ترتيب القسم", "course": "ترتيب المقرر والدورة"}
         context = board["context"]
+        wording = board["wording"]
         cohort = f"السنة الدراسية {context['study_year']}" if context.get("study_year") else None
-        heading = [labels[board["scope"]], cohort, context.get("academic_year"), context.get("department"),
+        heading = [wording["board"], cohort, context.get("academic_year"), context.get("department"),
                    context.get("course"), context.get("session")]
-        lines = [" · ".join(filter(None, heading)), "الدرجات المتساوية تشترك في المرتبة."]
+        lines = [" · ".join(filter(None, heading)), wording["ties"], wording["disclosure"], wording["limit"]]
         if board["as_of"]:
             lines.append(f"آخر تحديث · {localtime(board['as_of']):%Y-%m-%d %H:%M}")
         policies = board["policy_versions"]
@@ -612,25 +624,44 @@ def _student_command(actor, name, argument):
             if len(policies) > 3:
                 label += f" · {len(policies) - 3} نسخ أخرى"
             lines.append(label)
-        states = {"updating": "الترتيب قيد التحديث. تظهر النتائج الجاهزة حالياً فقط.",
-                  "pending": "النتائج الرسمية قيد الانتظار."}
-        if board["state"] in states:
-            lines.append(states[board["state"]])
+        if board["state"] in {"updating", "pending", "ready"}:
+            lines.append(wording["freshness"])
         entries = (f"{row['position']} · {row['participant']} · {row['score']}" for row in board["items"])
         return "\n".join(lines + [_page_lines(entries, page, f"{name} {board['scope']} {board['key']}".rstrip(),
-                                                "لا يتوفر ترتيب معتمد لهذا النطاق.")])
+                                                wording["freshness"])])
     if name == "/claim":
         require(identity.TOKEN.fullmatch(argument), 422)
         return "طلب الربط قيد المراجعة · " + identity.request_claim(account, argument)
     if name == "/claim_candidates":
         year, student_id = _split(argument, 2)
-        year = _id(year)
+        year = _id(identity.digits(year))
         require(1900 <= year <= 2200 and len(student_id) <= 64, 422)
         rows = identity.claim_candidates(account, year, student_id or None)
-        return "\n".join(f"{row['official_name']} · {row['academic_year']} · {row['department'] or ''}\n"
+        body = "\n".join(f"{row['official_name']} · {row['academic_year']} · {row['department'] or ''}\n"
                          f"/select_candidate {row['candidate']}" for row in rows) or "لم يُعثر على سجل مطابق."
+        if rows.truncated:
+            body += f"\nتم عرض أعلى {rows.limit} نتيجة؛ أضف الرقم الجامعي لتضييق البحث."
+        if rows and identity.claim_status(account)["pending_claim"]:
+            body += "\nملاحظة: يوجد طلب ربط قيد المراجعة حالياً (/claim_status)."
+        return body
     if name == "/select_candidate":
         return "طلب الربط قيد المراجعة · " + identity.select_candidate(account, argument)
+    if name == "/claim_status":
+        status_info = identity.claim_status(account)
+        lines = []
+        if status_info["linked_provenance"] == "faculty":
+            rec = status_info["linked_record"]
+            lines.append(f"الحساب مرتبط بسجل رسمي · {rec['official_name']}"
+                         + (f" · {rec['department']}" if rec["department"] else ""))
+        elif status_info["linked_provenance"] == "user_submitted":
+            lines.append(f"الحساب مرتبط بسجل مؤقت · {status_info['linked_record']['official_name']}")
+        else:
+            lines.append("الحساب غير مرتبط بسجل أكاديمي حالياً.")
+        if status_info["pending_claim"]:
+            pending = status_info["pending_claim"]
+            lines.append(f"طلب قيد المراجعة · {pending['id']} · {pending['match_basis']}")
+        lines.append(f"وضع المطابقة · {status_info['candidate_mode']}")
+        return "\n".join(lines)
     if name == "/provisional":
         identity.provisional_record(account, identity.profile(account)["display_name"])
         return "تم إنشاء سجل أكاديمي مؤقت."
@@ -687,7 +718,7 @@ def _student_command(actor, name, argument):
 
 
 _STUDENT = {"/results", "/profile", "/report", "/progress", "/evaluation", "/courses", "/find_record", "/directory", "/library", "/zanqa", "/software", "/software_draft", "/rankings", "/guide", "/guide_status", "/guide_refresh", "/guide_exams", "/claim",
-            "/claim_candidates", "/select_candidate", "/provisional", "/tips", "/tip_draft", "/tip_edit",
+            "/claim_candidates", "/select_candidate", "/claim_status", "/provisional", "/tips", "/tip_draft", "/tip_edit",
             "/tip_submit", "/my_tips", "/report_status", "/report_content", "/my_contributions", "/contribution_status"}
 _EVIDENCED_ACTIONS = {
     "/approve_claim": ("identity", lambda actor, ref, proof: identity.approve_claim(ref, actor, proof)),
@@ -701,53 +732,121 @@ _EVIDENCED_ACTIONS = {
 
 
 _ADMIN_HELP = {
-    "operations": "/health · /metrics · /stats · /operation ID · /operation_evidence ID · /retry_outbox ID EVIDENCE · /row_reviews ID [AFTER] · /resolve_row JOB ATTEMPT KEY RESOLUTION EVIDENCE · /reextract ID EVIDENCE · /pause ID REASON · /resume ID REASON · /rescan ROOT EVIDENCE · /sources [AFTER]",
-    "publication": "/source_priority SCOPE · /copies SCOPE [AFTER] · /reconcile_copy COPY EVIDENCE · /source_root ROOT enable|disable EVIDENCE",
-    "identity": "/users [AFTER] · /registration_audit [AFTER] · /pending_claims [AFTER] · /claim_invite ACCOUNT RECORD EVIDENCE · /approve_claim ID EVIDENCE · /reject_claim ID EVIDENCE · /relink_account ACCOUNT RECORD EVIDENCE · /row_identity JOB ROW_REF EXAM UNIV_ID EVIDENCE ORIGIN | NAME",
-    "policy": "/policies [AFTER] · /policy ID · /stage_policy JSON · /activate_policy ID EVIDENCE [retro=PROOF] · /rollback_policy ID EVIDENCE REASON [retro=PROOF] · /promotion_override YEAR LIMIT REASON EVIDENCE [retro=PROOF] · /confirm_year_end RECORD YEAR STUDY_YEAR EVIDENCE · /carried_override RECORD YEAR COURSE add|remove REASON EVIDENCE",
-    "content": "/moderation · /review_content ID · /moderate_resource ID approve|reject|withdraw EVIDENCE · /material_reports · /review_material_report ID withdraw|dismiss EVIDENCE · /review_tip ID · /moderate_tip ID approve|reject|withdraw EVIDENCE · /approve_content ID EVIDENCE · /reject_content ID EVIDENCE · /takedown ID EVIDENCE · /curate · /curate_software · /curated COURSE [p2] · /withdraw_resource ID EVIDENCE · /approve_excerpt",
+    "operations": "/health · /metrics · /stats · /operation ID · /operation_evidence ID · /retry_outbox ID EVIDENCE · /row_reviews ID [AFTER] · /reextract ID EVIDENCE · /pause ID REASON · /resume ID REASON · /rescan ROOT EVIDENCE · /rescans [ROOT|AFTER] · /sources [AFTER] · /source_quarantine ROOT [AFTER]",
+    "publication": "/source_priority SCOPE · /copies SCOPE [AFTER] · /retired_files [AFTER] · /reconcile_copy COPY EVIDENCE · /source_root ROOT enable|disable EVIDENCE",
+    "identity": "/users [bound=1|0] [linked=1|0] [provenance=faculty|user_submitted|none] [pending=1|0] [AFTER] · /registration_audit [AFTER] · /pending_claims [AFTER] · /claim_review CLAIM_ID · /provisional_records [AFTER] · /provisional_review ACCOUNT_ID · /claim_invite ACCOUNT RECORD EVIDENCE · /approve_claim ID EVIDENCE · /reject_claim ID EVIDENCE · /relink_account ACCOUNT RECORD EVIDENCE · /recover_student_chat ACCOUNT EVIDENCE · /row_identity JOB ROW_REF EXAM UNIV_ID EVIDENCE ORIGIN | NAME",
+    "policy": "/policies [AFTER] · /policy ID · /stage_policy JSON · /activate_policy ID EVIDENCE [retro=PROOF] · /rollback_policy ID EVIDENCE REASON [retro=PROOF] · /promotion_override YEAR LIMIT REASON EVIDENCE [depts=CS] [years=1,2] [retro=PROOF] · /revoke_promotion_override ID REASON EVIDENCE [retro=PROOF] · /promotion_overrides [YEAR] [AFTER] · /confirm_year_end RECORD YEAR STUDY_YEAR EVIDENCE · /carried_override RECORD YEAR COURSE add|remove REASON EVIDENCE · /carried_overrides [RECORD] [AFTER]",
+    "content": "/moderation · /review_content ID · /moderate_resource ID approve|reject|withdraw EVIDENCE · /material_reports · /review_material_report ID withdraw|dismiss EVIDENCE · /review_tip ID · /moderate_tip ID approve|reject|withdraw EVIDENCE · /approve_content ID EVIDENCE · /reject_content ID EVIDENCE · /takedown ID EVIDENCE · /curate · /curate_software · /curated COURSE [p2] · /withdraw_resource ID EVIDENCE · /approve_excerpt · /guide_source MATERIAL SCOPE EVIDENCE SECTION · /revoke_guide_source MATERIAL SCOPE EVIDENCE",
     "alerts": "/resend ID EVIDENCE",
 }
 
 
-def _help(actor):
+def _student_help_lines():
     lines = ["فهيم · /profile · /results [COURSE] · /report · /progress · /library · /zanqa · /guide · /claim"]
     if academic.ranking_enabled():
         lines.append("/rankings [overall] · /rankings study_year YEAR/ACADEMIC_YEAR · /rankings department CODE/YEAR/ACADEMIC_YEAR · /rankings course SCOPE")
     lines.extend(["/register PHONE · /verify_phone CODE · /account_recovery [PHONE] · /account_recovery_status · /bind CODE",
                   "/courses NAME · /results [COURSE] [p2] · /evaluation · /find_record NAME | year=ID exam=NUMBER course=ID",
                   "/library [course=ID study_year=1 academic_year=ID department=CODE semester=1 archive=1] [| SEARCH]"])
-    if config("record_directory_approval"):
+    if is_policy_approved(config("record_directory_approval")):
         lines.append("/directory NAME | year=ID exam=NUMBER course=ID")
     if config("content_reads"):
         lines.append("/library browse [archive=1] · /software [COURSE] [| NAME] [p2] · /zanqa COURSE [year=ID] [p2]")
         lines.append("/report_content MATERIAL rights|incorrect|privacy|other")
-        lines.append("/guide_exams COURSE · /guide COURSE [scope=ID minutes=30] TOPIC")
+        lines.append("/guide_exams COURSE · /guide COURSE [scope=ID minutes=30] TOPIC · /guide_status ID · /guide_refresh ID")
     if config("academic_claims"):
-        lines.append("/provisional")
-        if config("claim_candidate_approval"):
+        lines.append("/provisional · /claim_status")
+        candidate_mode = identity.claim_candidate_mode()
+        if candidate_mode == "exact_id_only":
+            lines.append("/claim_candidates YEAR UNIVERSITY_ID · /select_candidate CODE")
+        elif candidate_mode:
             lines.append("/claim_candidates YEAR [UNIVERSITY_ID] · /select_candidate CODE")
     if config("contribution_policy"):
-        lines.append("/tips COURSE · /my_tips · /tip_draft COURSE YEAR RIGHTS TITLE | TEXT · /tip_edit ID TITLE | TEXT · /tip_submit ID")
+        lines.append("/contribute COURSE RIGHTS [year=Y] [type=...] [public=0|1] TITLE · /software_draft COURSE URL TITLE | TEXT")
+        lines.append("/tips COURSE [p2] · /my_tips · /tip_draft COURSE [YEAR] RIGHTS TITLE | TEXT · /tip_edit ID TITLE | TEXT · /tip_submit ID")
         lines.append("/my_contributions · /contribution_status ID")
+    return lines
+
+
+def _admin_sections(actor, role):
+    super_admin = role["role"] == "super_admin"
+    scopes = set(role["scopes"])
+    sections = {}
+    for scope, help_text in _ADMIN_HELP.items():
+        if not (super_admin or scope in scopes):
+            continue
+        extra = []
+        if scope == "operations" and (super_admin or {"identity", "operations"} <= scopes):
+            extra.append("/resolve_row JOB ATTEMPT ROW reconciled|dismissed EVIDENCE")
+        if scope == "identity" and (super_admin or {"identity", "publication"} <= scopes):
+            extra.extend([
+                "/merge_records FROM TO EVIDENCE · /split_record FROM TO YEAR EVIDENCE",
+                "/reconcile_annual FROM TO YEAR KEEP_EXAM EVIDENCE · /identity_check RECORD · /retired_exams YEAR [AFTER]",
+            ])
+        sections[scope] = [help_text, *extra]
+    if super_admin:
+        sections["super_admin"] = [
+            "/admin TELEGRAM_ID SCOPES",
+            "/recovery_approver TELEGRAM_ID enable|disable EVIDENCE",
+            "/audit [AFTER]",
+        ]
+    return sections
+
+
+def _role_summary(actor, role, is_approver, account):
+    parts = []
+    if role:
+        if role["role"] == "super_admin":
+            parts.append("الإدارة العليا (super_admin)")
+        else:
+            scopes = ", ".join(sorted(role["scopes"])) or "بدون نطاقات"
+            parts.append(f"مشرف ({scopes})")
+    elif account:
+        parts.append("طالب موثّق")
+    else:
+        parts.append("مستخدم عام")
+    if is_approver:
+        parts.append("مفوّض تعافي")
+    return "الدور الحالي · " + " + ".join(parts)
+
+
+def _help(actor, topic="", *, unknown=False):
+    topic = (topic or "").strip().lower()
+    account = identity.telegram_account(actor)
     role = admin_access.admin_role(actor)
+    is_approver = bool(one("SELECT 1 FROM faheem_mvp.recovery_approvers WHERE telegram_id=%s AND active", (actor,)))
+    student_lines = _student_help_lines()
+    admin_sections = _admin_sections(actor, role) if role else {}
+    recovery_lines = ["/request_recovery OLD NEW EVIDENCE · /recover ID"] if is_approver else []
+
+    allowed_topics = ["student", *admin_sections.keys()]
+    if recovery_lines:
+        allowed_topics.append("recovery")
+
+    if topic:
+        if topic == "student":
+            section_lines = student_lines
+        elif topic in admin_sections:
+            section_lines = [f"[{topic}]", *admin_sections[topic]]
+        elif topic == "recovery" and recovery_lines:
+            section_lines = ["[recovery]", *recovery_lines]
+        else:
+            hint = " · ".join(f"/help {name}" for name in allowed_topics)
+            return f"هذا القسم غير متاح ضمن صلاحياتك الحالية.\n{_role_summary(actor, role, is_approver, account)}\nالأقسام المتاحة: {hint}"
+        return "\n".join([_role_summary(actor, role, is_approver, account), *section_lines])
+
+    lines = [_role_summary(actor, role, is_approver, account), *student_lines]
     if role:
         super_admin = role["role"] == "super_admin"
         lines.append("أوامر الإدارة العليا" if super_admin else "أوامر الإدارة")
-        lines.extend(help_text for scope, help_text in _ADMIN_HELP.items() if super_admin or scope in role["scopes"])
-        if super_admin:
-            lines.append("/admin TELEGRAM_ID SCOPES")
-            lines.append("/recovery_approver TELEGRAM_ID enable|disable EVIDENCE")
-            lines.append("/audit [AFTER]")
-        if super_admin or {"identity", "publication"} <= set(role["scopes"]):
-            lines.append("/merge_records FROM TO EVIDENCE · /split_record FROM TO YEAR EVIDENCE")
-            lines.append("/reconcile_annual FROM TO YEAR KEEP_EXAM EVIDENCE")
-        if super_admin or {"identity", "operations"} <= set(role["scopes"]):
-            lines.append("/resolve_row JOB ATTEMPT ROW reconciled|dismissed EVIDENCE")
-        if super_admin or "content" in role["scopes"]:
-            lines.append("/guide_source MATERIAL SCOPE EVIDENCE SECTION · /revoke_guide_source MATERIAL SCOPE EVIDENCE")
-    if one("SELECT 1 FROM faheem_mvp.recovery_approvers WHERE telegram_id=%s AND active", (actor,)):
-        lines.append("/request_recovery OLD NEW EVIDENCE · /recover ID")
+        for scope, section in admin_sections.items():
+            lines.extend(section)
+    if recovery_lines:
+        lines.extend(recovery_lines)
+    if len(allowed_topics) > 1:
+        lines.append("تصفية المساعدة · " + " · ".join(f"/help {name}" for name in allowed_topics))
+    if unknown:
+        lines.insert(0, "الأمر غير معروف. الأوامر المتاحة لدورك:")
     return "\n".join(lines)
 
 
@@ -768,22 +867,66 @@ def _listing(rows, command_name, cursor_key):
 
 
 def _admin_listing(actor, name, argument):
-    scope = "identity" if name in {"/users", "/registration_audit", "/pending_claims"} else "operations" if name == "/sources" else "publication"
+    scope = ("identity" if name in {"/users", "/registration_audit", "/pending_claims", "/provisional_records"}
+             else "operations" if name in {"/sources", "/rescans", "/source_quarantine"} else "publication")
     _with_scope(actor, scope)
     if name == "/pending_claims":
         rows = query("""
-            SELECT id,account_id,record_id,created_at FROM faheem_mvp.record_claims
+            SELECT id,account_id,record_id,match_basis,match_count,created_at FROM faheem_mvp.record_claims
             WHERE state='pending' AND id>%s ORDER BY id LIMIT 16
         """, (_uuid(argument) if argument else "00000000-0000-0000-0000-000000000000",))
         return _listing(rows, name, "id")
+    if name == "/provisional_records":
+        return _listing(identity.provisional_queue(after=_id(argument) if argument else 0), name, "record_id")
     if name == "/users":
-        rows = query("""
-            SELECT a.id,a.created_at,EXISTS (SELECT 1 FROM faheem_mvp.telegram_bindings b WHERE b.account_id=a.id) AS bound,
-              EXISTS (SELECT 1 FROM faheem_mvp.academic_account_links l WHERE l.account_id=a.id AND l.ended_at IS NULL) AS linked
-            FROM faheem_mvp.student_accounts a WHERE a.id>%s ORDER BY a.id LIMIT 16
-        """, (_id(argument) if argument else 0,))
-        identity.audit("admin_user_list_read", actor, "students")
-        return _listing(rows, name, "id")
+        after = None
+        filters = {}
+        filter_tokens = []
+        for token in argument.split():
+            if re.fullmatch(r"[0-9]{1,19}", token):
+                require(after is None, 422)
+                after = _id(token)
+            else:
+                key, sep, value = token.partition("=")
+                require(sep and key in {"bound", "linked", "provenance", "pending"} and key not in filters, 422)
+                if key in {"bound", "linked", "pending"}:
+                    require(value in {"0", "1"}, 422)
+                    filters[key] = value == "1"
+                else:
+                    require(value in {"faculty", "user_submitted", "none"}, 422)
+                    filters[key] = value
+                filter_tokens.append(f"{key}={value}")
+        where = ["a.id>%s"]
+        params = [after or 0]
+        bound_expr = "EXISTS (SELECT 1 FROM faheem_mvp.telegram_bindings b WHERE b.account_id=a.id)"
+        linked_expr = "EXISTS (SELECT 1 FROM faheem_mvp.academic_account_links l WHERE l.account_id=a.id AND l.ended_at IS NULL)"
+        pending_expr = "EXISTS (SELECT 1 FROM faheem_mvp.record_claims c WHERE c.account_id=a.id AND c.state='pending')"
+        prov_expr = """(
+            SELECT r.provenance FROM faheem_mvp.academic_account_links l
+            JOIN faheem_mvp.academic_records r ON r.id=l.academic_record_id
+            WHERE l.account_id=a.id AND l.ended_at IS NULL LIMIT 1
+        )"""
+        if "bound" in filters:
+            where.append(bound_expr if filters["bound"] else f"NOT {bound_expr}")
+        if "linked" in filters:
+            where.append(linked_expr if filters["linked"] else f"NOT {linked_expr}")
+        if "pending" in filters:
+            where.append(pending_expr if filters["pending"] else f"NOT {pending_expr}")
+        if "provenance" in filters:
+            if filters["provenance"] == "none":
+                where.append(f"{prov_expr} IS NULL")
+            else:
+                where.append(f"{prov_expr}=%s")
+                params.append(filters["provenance"])
+        rows = query(f"""
+            SELECT a.id,a.created_at,{bound_expr} AS bound,{linked_expr} AS linked,
+                   {prov_expr} AS link_provenance,{pending_expr} AS pending_claim
+            FROM faheem_mvp.student_accounts a
+            WHERE {' AND '.join(where)} ORDER BY a.id LIMIT 16
+        """, tuple(params))
+        identity.audit("admin_user_list_read", actor, "students", " ".join(filter_tokens) if filter_tokens else None)
+        cmd = " ".join([name, *filter_tokens])
+        return _listing(rows, cmd, "id")
     if name == "/registration_audit":
         after = 0
         action_filter = "student_registered"
@@ -811,6 +954,24 @@ def _admin_listing(actor, name, argument):
         """, tuple(params))
         identity.audit("registration_audit_read", actor, action_filter)
         return _listing(rows, name, "id")
+    if name == "/rescans":
+        root_filter = None
+        after_id = None
+        if argument:
+            if re.fullmatch(r"[0-9a-fA-F-]{36}", argument):
+                after_id = _uuid(argument)
+            else:
+                require(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", argument), 422)
+                root_filter = argument
+        rows = query("""
+            SELECT q.id,q.root_id,q.requested_at,q.completed_at,q.scan_id,COALESCE(s.state,'queued') AS state
+            FROM faheem_mvp.drive_rescan_requests q
+            LEFT JOIN faheem_mvp.drive_scan_runs s ON s.id=q.scan_id
+            WHERE (%s::text IS NULL OR q.root_id=%s)
+              AND (%s::uuid IS NULL OR q.id<%s::uuid)
+            ORDER BY q.completed_at IS NOT NULL ASC, q.requested_at DESC, q.id DESC LIMIT 16
+        """, (root_filter, root_filter, after_id, after_id))
+        return _listing(rows, name if not root_filter else f"{name} {root_filter}", "id")
     if name == "/sources":
         require(not argument or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", argument), 422)
         rows = query("""
@@ -824,6 +985,22 @@ def _admin_listing(actor, name, argument):
             ) s ON true WHERE r.id>%s ORDER BY r.id LIMIT 16
         """, (argument,))
         return _listing(rows, name, "id")
+    if name == "/source_quarantine":
+        root_id, after = _split(argument, 2)
+        require(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", root_id) and (not after or re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", after)), 422)
+        require(one("SELECT 1 FROM faheem_mvp.faculty_roots WHERE id=%s", (root_id,)), 404)
+        rows = query("""
+            SELECT provider_id,reason,observed_at FROM faheem_mvp.drive_file_dispositions
+            WHERE root_id=%s AND provider_id>%s ORDER BY provider_id LIMIT 16
+        """, (root_id, after))
+        return _listing(rows, f"{name} {root_id}", "provider_id")
+    if name == "/retired_files":
+        require(not argument or re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", argument), 422)
+        rows = query("""
+            SELECT provider_id,retired_at,deletion_verified_at FROM faheem_mvp.retired_managed_files
+            WHERE provider_id>%s ORDER BY provider_id LIMIT 16
+        """, (argument,))
+        return _listing(rows, name, "provider_id")
     scope_id, after = _split(argument, 2)
     scope_id = _id(scope_id)
     if name == "/source_priority":
@@ -867,14 +1044,15 @@ def command(actor, text, document=None):
         return f"أُرسلت المساهمة إلى المشرف للمراجعة · /contribution_status {entry}"
     if name in _STUDENT:
         return _student_command(actor, name, argument)
-    if name in {"/users", "/registration_audit", "/pending_claims", "/sources", "/source_priority", "/copies"}:
+    if name in {"/users", "/registration_audit", "/pending_claims", "/provisional_records", "/sources", "/rescans", "/source_quarantine", "/retired_files", "/source_priority", "/copies"}:
         return _admin_listing(actor, name, argument)
     if name == "/rescan":
         root, proof = _split(argument, 2)
         return "طلب إعادة المزامنة · " + operations.request_rescan(actor, root, _evidence(proof))
     if name == "/reconcile_copy":
-        copy, proof = _split(argument, 2)
-        operations.request_copy_check(actor, _id(copy), _evidence(proof))
+        copy_ref, proof = _split(argument, 2)
+        target = _id(copy_ref) if re.fullmatch(r"[0-9]{1,19}", copy_ref) else _uuid(copy_ref)
+        operations.request_copy_check(actor, target, _evidence(proof))
         return "أُرسل طلب فحص النسخة المدارة."
     if name == "/source_root":
         _with_scope(actor, "publication")
@@ -935,6 +1113,12 @@ def command(actor, text, document=None):
         identity_repair.move_official_identity(actor, _id(source), _id(target), _evidence(proof),
                                                year=_id(year), keep_exam=exam)
         return "تم تسجيل قرار تعارض الأرقام الامتحانية."
+    if name == "/identity_check":
+        return encoded(identity_repair.inspect_annual_identity(actor, _id(argument)))
+    if name == "/retired_exams":
+        year, after = _split(argument, 2)
+        require(not after or re.fullmatch(r"[0-9]{1,32}", after), 422)
+        return _listing(identity_repair.retired_exam_queue(actor, _id(year), after=after), f"{name} {year}", "exam_number")
     if name in {"/moderation", "/review_tip", "/moderate_tip", "/moderate_resource"}:
         _with_scope(actor, "content")
         if name == "/moderation":
@@ -1014,6 +1198,12 @@ def command(actor, text, document=None):
         if status["state"] == "unknown":
             return "تعذّر تأكيد إرسال الرمز. إذا ظهر في المحادثة فاستخدمه، أو اطلب رمزاً جديداً عبر /account_recovery."
         return "قبِل تيليغرام إرسال رمز الاستعادة. يمكنك استخدامه في بوابة فهيم."
+    if name == "/claim_review":
+        _with_scope(actor, "identity")
+        return encoded(identity.review_claim(actor, _uuid(argument)))
+    if name == "/provisional_review":
+        _with_scope(actor, "identity")
+        return encoded(identity.review_provisional(actor, _id(argument)))
     if name == "/claim_invite":
         _with_scope(actor, "identity")
         account, record, proof = _split(argument, 3)
@@ -1023,6 +1213,10 @@ def command(actor, text, document=None):
         account, record, proof = _split(argument, 3)
         identity.relink_account(actor, _id(account), _id(record), _evidence(proof))
         return "تم استبدال وربط السجل الأكاديمي."
+    if name == "/recover_student_chat":
+        _with_scope(actor, "identity")
+        account, proof = _split(argument, 2)
+        return "رمز استعادة الحساب بعد فقدان المحادثة · " + identity.recover_lost_chat(actor, _id(account), _evidence(proof))
     if name == "/confirm_year_end":
         _with_scope(actor, "policy")
         record, year, study, proof = _split(argument, 4)
@@ -1067,20 +1261,61 @@ def command(actor, text, document=None):
     if name == "/promotion_override":
         _with_scope(actor, "policy")
         parts = argument.split()
-        require(len(parts) in (4, 5), 422)
-        retro = None
-        if len(parts) == 5:
-            require(parts[4].startswith("retro="), 422)
-            retro = _evidence(parts[4][6:])
-        entry = academic.set_promotion_override(actor, _id(parts[0]), _id(parts[1], allow_zero=True),
-                                                parts[2], _evidence(parts[3]), retroactive_authority=retro)
+        require(len(parts) >= 4, 422)
+        retro = study_years = departments = None
+        for token in parts[4:]:
+            if token.startswith("retro="):
+                require(retro is None, 422)
+                retro = _evidence(token[6:])
+            elif token.startswith("depts="):
+                require(departments is None and token[6:], 422)
+                departments = token[6:].split(",")
+            elif token.startswith("years="):
+                require(study_years is None and token[6:], 422)
+                study_years = [_id(val) for val in token[6:].split(",")]
+            else:
+                require(False, 422)
+        entry = academic.set_promotion_override(
+            actor, _id(parts[0]), _id(parts[1], allow_zero=True),
+            parts[2], _evidence(parts[3]),
+            study_years=study_years, departments=departments, retroactive_authority=retro,
+        )
         return f"تم تسجيل تعديل حد الحمل السنوي ({entry}) وإرسال التقييم لإعادة الحساب."
+    if name == "/revoke_promotion_override":
+        _with_scope(actor, "policy")
+        parts = argument.split()
+        require(len(parts) in (3, 4), 422)
+        retro = None
+        if len(parts) == 4:
+            require(parts[3].startswith("retro="), 422)
+            retro = _evidence(parts[3][6:])
+        academic.revoke_promotion_override(actor, _id(parts[0]), parts[1], _evidence(parts[2]),
+                                           retroactive_authority=retro)
+        return "تم إلغاء تعديل حد الحمل السنوي وإرسال التقييم لإعادة الحساب."
+    if name == "/promotion_overrides":
+        _with_scope(actor, "policy")
+        parts = argument.split()
+        require(len(parts) <= 2, 422)
+        year = _id(parts[0]) if len(parts) >= 1 else None
+        after = _id(parts[1], allow_zero=True) if len(parts) == 2 else 0
+        rows = academic.promotion_overrides(actor, year=year, after=after)
+        return _listing(rows, f"/promotion_overrides {year}" if year else "/promotion_overrides", "id")
     if name == "/carried_override":
         _with_scope(actor, "policy")
         record, year, course, action, reason, evidence = _split(argument, 6)
         require(action in {"add", "remove"}, 422)
-        academic.set_carried_override(actor, _id(record), _id(year), _id(course), action == "add", reason, _evidence(evidence))
-        return "تم تسجيل التعديل وإرسال التقييم لإعادة الحساب."
+        entry = academic.set_carried_override(actor, _id(record), _id(year), _id(course), action == "add", reason, _evidence(evidence))
+        if entry is None:
+            return "لم تتغير حالة المقرر عن الوضع الحالي."
+        return f"تم تسجيل التعديل ({entry}) وإرسال التقييم لإعادة الحساب."
+    if name == "/carried_overrides":
+        _with_scope(actor, "policy")
+        parts = argument.split()
+        require(len(parts) <= 2, 422)
+        record = _id(parts[0]) if len(parts) >= 1 else None
+        after = _id(parts[1], allow_zero=True) if len(parts) == 2 else 0
+        rows = academic.carried_overrides(actor, record=record, after=after)
+        return _listing(rows, f"/carried_overrides {record}" if record else "/carried_overrides", "id")
     if name == "/curate":
         _with_scope(actor, "content")
         course, kind, ref, proof, message = _split(argument, 5)
@@ -1161,4 +1396,6 @@ def command(actor, text, document=None):
         ref, proof = _split(argument, 2)
         action(actor, _uuid(ref), _evidence(proof))
         return "تم تسجيل الإجراء."
-    return _help(actor)
+    if name in {"/help", "/start"}:
+        return _help(actor, argument if name == "/help" else "")
+    return _help(actor, unknown=bool(name))

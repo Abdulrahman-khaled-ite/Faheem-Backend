@@ -3,31 +3,43 @@
 {% block content %}
 <section class="sheet">
     <h1>ربط السجل الأكاديمي</h1>
-    {% if can_search_candidates %}
-        <form method="post">
-            {% csrf_token %}
-            <input type="hidden" name="action" value="find">
-            <label for="academic-year">سنة بداية العام الأكاديمي</label>
-            <input id="academic-year" name="year" type="number" min="1900" max="2200" required>
-            <label for="university-id">الرقم الجامعي (اختياري)</label>
-            <input id="university-id" name="university_id" maxlength="64" dir="ltr">
-            <button type="submit">البحث بالاسم المسجّل في الحساب</button>
-        </form>
+    {% if claim_status.linked_provenance == 'faculty' %}
+        <p role="status">حسابك مرتبط بالفعل بسجل أكاديمي رسمي موثق.</p>
+    {% else %}
+        {% if claim_status.pending_claim %}
+            <p role="status">لديك طلب ربط قيد المراجعة حالياً · <bdi>{{ claim_status.pending_claim.id }}</bdi></p>
+        {% endif %}
+        {% if can_search_candidates %}
+            <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="find">
+                <label for="academic-year">سنة بداية العام الأكاديمي</label>
+                <input id="academic-year" name="year" type="number" min="1900" max="2200" value="{{ year|default:'' }}" required>
+                <label for="university-id">الرقم الجامعي {% if exact_id_required %}(مطلوب){% else %}(اختياري){% endif %}</label>
+                <input id="university-id" name="university_id" maxlength="64" dir="ltr" value="{{ university_id|default:'' }}" {% if exact_id_required %}required{% endif %}>
+                <button type="submit">البحث بالاسم المسجّل في الحساب</button>
+            </form>
+        {% endif %}
+        {% if searched and not options %}<p role="status">لم يُعثر على سجل مطابق.</p>{% endif %}
+        {% if candidates_truncated %}<p role="status">تم عرض أعلى {{ candidate_limit }} نتيجة مطابقة؛ أضف الرقم الجامعي لتضييق البحث.</p>{% endif %}
+        {% for candidate in options %}
+            <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="select">
+                <input type="hidden" name="candidate" value="{{ candidate.candidate }}">
+                <p>{{ candidate.official_name }} · <bdi>{{ candidate.academic_year }}</bdi>{% if candidate.department %} · {{ candidate.department }}{% endif %}</p>
+                {% if not claim_status.pending_claim %}
+                    <button type="submit">طلب مراجعة الربط</button>
+                {% endif %}
+            </form>
+        {% endfor %}
+        {% if claim_status.linked_provenance != 'user_submitted' %}
+            <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="provisional">
+                <button class="second" type="submit">إنشاء سجل مؤقت بالاسم المسجّل</button>
+            </form>
+        {% endif %}
     {% endif %}
-    {% if searched and not options %}<p role="status">لم يُعثر على سجل مطابق.</p>{% endif %}
-    {% for candidate in options %}
-        <form method="post">
-            {% csrf_token %}
-            <input type="hidden" name="action" value="select">
-            <input type="hidden" name="candidate" value="{{ candidate.candidate }}">
-            <p>{{ candidate.official_name }} · <bdi>{{ candidate.academic_year }}</bdi>{% if candidate.department %} · {{ candidate.department }}{% endif %}</p>
-            <button type="submit">طلب مراجعة الربط</button>
-        </form>
-    {% endfor %}
-    <form method="post">
-        {% csrf_token %}
-        <input type="hidden" name="action" value="provisional">
-        <button class="second" type="submit">إنشاء سجل مؤقت بالاسم المسجّل</button>
-    </form>
 </section>
 {% endblock %}

@@ -148,6 +148,14 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self._send(status, body, secret=secret, nonce=nonce)
 
+    def _drain_small_body(self, limit=4096):
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            return
+        if 0 < size <= limit:
+            self.rfile.read(size)
+
     def do_GET(self):
         self.respond(200 if self.path == "/health" else 404, {})
 
@@ -155,9 +163,11 @@ class Handler(BaseHTTPRequestHandler):
         token = os.environ.get("FAHEEM_INGESTION_TOKEN", "")
         authorization = self.headers.get("Authorization", "")
         if not authorization.startswith("Faheem-v1 "):
+            self._drain_small_body()
             self.respond(403, {})
             return
         if self.path not in {"/v1/extract", "/v1/extract/jobs", "/v1/extract/status", "/v1/extract/artifact", "/v1/validate-pdf"}:
+            self._drain_small_body()
             self.respond(404, {})
             return
         nonce = None

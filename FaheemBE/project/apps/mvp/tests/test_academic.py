@@ -837,3 +837,385 @@ class S06GovernanceAndEvaluationTest(PublicationFixture, TestCase):
             err_403 = self.client.post("/record-search", {"scope": "directory", "name": "طالب"})
             self.assertEqual(403, err_403.status_code)
             self.assertIn("ليس لديك صلاحية للوصول إلى هذا الإجراء أو الصفحة", err_403.content.decode())
+
+    def test_u12_signed_decree_text_dry_run_stage_policy_and_worked_cases_cli(self):
+        import json
+        from io import StringIO
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+
+        signed_policy = {
+            "version": "u12-decree-167-2026",
+            "first_year": 2025,
+            "last_year": 2025,
+            "authority_ref": "decree-167-2026",
+            "citation": "Decree 167/2026",
+            "decree_text": "قرار مجلس الكلية رقم 167/2026 بشأن مساعدة مادتين بعلامة 59 لقسم CS فقط في عام 2025.",
+            "precedence": 200,
+            "rules": {
+                "pass_mark": 60,
+                "eligible_session_orders": [1, 2],
+                "include_missing_attempts": False,
+                "absent_handling": "exclude",
+                "promotion_limit": 4,
+                "assistance": [
+                    {
+                        "outstanding": 9,
+                        "candidate_mark": 59,
+                        "courses": 2,
+                        "scope": "exceptional",
+                        "first_year": 2025,
+                        "last_year": 2025,
+                        "departments": ["CS"],
+                        "authority_ref": "decree-167-2026",
+                        "decree_clause": "المادة 2/أ - مساعدة استثنائية لقسم CS لعام 2025",
+                    }
+                ],
+                "graduation": {"final_study_year": 5, "departments": ["CS"], "authority_ref": "grad-rule"},
+            },
+        }
+        flags = {**settings.MVP_CONFIG, "policy_activation": True, "open_academic_year": 2025, "academic_reads": True}
+        with TemporaryDirectory() as tmp, self.settings(MVP_CONFIG=flags):
+            policy_path = Path(tmp) / "policy.json"
+            policy_path.write_text(json.dumps(signed_policy), encoding="utf-8")
+            dry_out = StringIO()
+            call_command("mvp", "stage-policy", str(policy_path), "--dry-run", stdout=dry_out)
+            dry_result = json.loads(dry_out.getvalue())
+            self.assertTrue(dry_result["dry_run"])
+            self.assertTrue(dry_result["has_decree_text"])
+            self.assertFalse(dry_result["requires_retroactivity_authority"])
+            self.assertIsNone(one("SELECT id FROM faheem_mvp.academic_policies WHERE version=%s",
+                                  ("u12-decree-167-2026",)))
+
+            stage_out = StringIO()
+            call_command("mvp", "stage-policy", str(policy_path), stdout=stage_out)
+            policy_id = stage_out.getvalue().strip()
+            preview = academic.policy_preview(policy_id)
+            self.assertEqual(signed_policy["decree_text"], preview["decree_text"])
+            academic.activate_policy(policy_id, 42, "decree-167-2026")
+            confirm_year_end(self.record, self.years[2025], 1, 42, "u12-year-end")
+            invalidate(self.record)
+            refresh_evaluation(self.record)
+            stored_eval = one("""
+                SELECT result FROM faheem_mvp.annual_academic_evaluations
+                WHERE academic_record_id=%s AND academic_year_id=%s
+            """, (self.record, self.years[2025]))["result"]
+            self.assertEqual(signed_policy["decree_text"], stored_eval["policy_decree_text"])
+
+            rows_9 = (
+                [{"course_id": idx, "study_year": 4, "start_year": 2025, "official_order": 1, "final_mark": 59}
+                 for idx in range(1, 3)]
+                + [{"course_id": idx, "study_year": 4, "start_year": 2025, "official_order": 1, "final_mark": 40}
+                   for idx in range(3, 10)]
+                + [{"course_id": 10, "study_year": 4, "start_year": 2025, "official_order": 1, "final_mark": 80}]
+            )
+            cases_payload = {
+                "policy_version": "u12-decree-167-2026",
+                "cases": [
+                    {
+                        "case_id": "cs-2025-decree-assisted",
+                        "department": "CS",
+                        "study_year": 4,
+                        "academic_start_year": 2025,
+                        "complete": True,
+                        "curriculum": list(range(1, 11)),
+                        "attempts": rows_9,
+                        "expected": {
+                            "state": "evaluated",
+                            "academic_outcome": "failed",
+                            "assistance_status": "applied_exceptional",
+                            "assistance_authority": "decree-167-2026",
+                            "carried_courses": [3, 4, 5, 6, 7, 8, 9],
+                        },
+                    },
+                    {
+                        "case_id": "net-2025-out-of-scope",
+                        "department": "NET",
+                        "study_year": 4,
+                        "academic_start_year": 2025,
+                        "complete": True,
+                        "curriculum": list(range(1, 11)),
+                        "attempts": rows_9,
+                        "expected": {
+                            "state": "evaluated",
+                            "academic_outcome": "failed",
+                            "assistance_status": "not_applicable",
+                            "carried_courses": [1, 2, 3, 4, 5, 6, 7, 8, 9],
+                        },
+                    },
+                    {
+                        "case_id": "cs-2024-missing-authority",
+                        "department": "CS",
+                        "study_year": 4,
+                        "academic_start_year": 2024,
+                        "complete": True,
+                        "curriculum": [1],
+                        "attempts": [{"course_id": 1, "study_year": 4, "start_year": 2024, "official_order": 1, "final_mark": 70}],
+                        "expected": {
+                            "state": "blocked",
+                            "blocking_reason": "POLICY_AUTHORITY_MISSING",
+                        },
+                    },
+                    {
+                        "case_id": "cs-2025-incomplete-pending",
+                        "department": "CS",
+                        "study_year": 4,
+                        "academic_start_year": 2025,
+                        "complete": False,
+                        "curriculum": [1],
+                        "attempts": [{"course_id": 1, "study_year": 4, "start_year": 2025, "official_order": 1, "final_mark": 75}],
+                        "expected": {
+                            "state": "pending",
+                            "readiness_state": "pending",
+                            "annual": {"4": "75.00"},
+                        },
+                    },
+                ],
+            }
+            cases_path = Path(tmp) / "worked-cases.json"
+            cases_path.write_text(json.dumps(cases_payload), encoding="utf-8")
+            verify_out = StringIO()
+            call_command("mvp", "verify-worked-cases", str(cases_path), stdout=verify_out)
+            verified = json.loads(verify_out.getvalue())
+            self.assertTrue(verified["matched"])
+            self.assertEqual(4, verified["cases_passed"])
+            self.assertTrue(verified["has_decree_text"])
+
+            cases_payload["cases"][0]["expected"]["academic_outcome"] = "passed"
+            cases_path.write_text(json.dumps(cases_payload), encoding="utf-8")
+            with self.assertRaises(CommandError):
+                call_command("mvp", "verify-worked-cases", str(cases_path), stdout=StringIO())
+
+    def test_fr_rec_10_progress_chart_chronological_series_svg_pdf_and_telegram(self):
+        # Publish marks across 2024 (avg 65.00%) and 2025 (avg 80.00%, delta +15.00%) to verify multi-year chart.
+        for cid, mark in zip(self.courses[:2], (60, 70)):
+            self._grade(cid, 2024, mark)
+        for cid, mark in zip(self.courses[2:4], (75, 85)):
+            self._grade(cid, 2025, mark)
+
+        flags = {**settings.MVP_CONFIG, "academic_reads": True}
+        with self.settings(MVP_CONFIG=flags):
+            account = insert(
+                "student_accounts",
+                {"phone": "0912345610", "display_name": "Progress Chart Student",
+                 "phone_evidence_ref": "fr-rec-10-phone", "password_hash": "unused"},
+                returning="id",
+            )
+            insert("academic_account_links", {
+                "account_id": account, "academic_record_id": self.record, "evidence_ref": "fr-rec-10-link",
+            })
+            insert("telegram_bindings", {"account_id": account, "telegram_id": 610})
+            token = _new_session(account)
+            session = self.client.session
+            session["student_token"] = token
+            session.save()
+
+            # 1) REST API returns chronologically ordered series with signed delta and start_year.
+            api_res = self.client.get("/api/v1/student/results", HTTP_AUTHORIZATION=f"Bearer {token}").json()
+            progress = api_res["progress"]
+            self.assertEqual(["2024-2025", "2025-2026"], [pt["year"] for pt in progress])
+            self.assertEqual([2024, 2025], [pt["start_year"] for pt in progress])
+            self.assertIsNone(progress[0]["delta"])
+            self.assertEqual("+15.00", progress[1]["delta"])
+            self.assertEqual("65.00%", progress[0]["percentage"])
+            self.assertEqual("80.00%", progress[1]["percentage"])
+
+            # 2) Web portal renders crisp inline SVG chart + polyline trend + expanded accessible summary table.
+            web_html = self.client.get("/").content.decode()
+            self.assertIn('class="progress-chart"', web_html)
+            self.assertIn("<polyline", web_html)
+            self.assertIn("65.00%", web_html)
+            self.assertIn("80.00%", web_html)
+            self.assertIn("+15.00%", web_html)
+            self.assertIn("<th scope=\"col\">التغيّر</th>", web_html)
+
+            # 3) PDF HTML template includes identical SVG progress chart & progression trend.
+            pdf_markup = report_html({
+                "record": api_res["record"],
+                "attempts": api_res["attempts"],
+                "progress": progress,
+                "academic_periods": api_res["academic_periods"],
+                "evaluation": api_res["evaluation"],
+                "study_year_extrema": api_res["study_year_extrema"],
+            })
+            self.assertIn('class="progress-chart"', pdf_markup)
+            self.assertIn("<polyline", pdf_markup)
+            self.assertIn("+15.00%", pdf_markup)
+
+            # 4) Telegram /progress renders Unicode bar chart with extrema and signed delta.
+            tg_prog = telegram.command(610, "/progress")
+            self.assertIn("65.00%", tg_prog)
+            self.assertIn("80.00% (+15.00%)", tg_prog)
+            self.assertIn("أعلى 85 · أدنى 75", tg_prog)
+            self.assertIn("■■■■■■■■□□", tg_prog)
+
+    def test_fr_rec_12_override_lifecycle_scoped_revocation_and_ledger_audit(self):
+        # Publish 5 failed + 1 passed in 2025 on CS record (self.record) -> default promotion_limit=4 fails.
+        for cid in self.courses[:5]:
+            self._grade(cid, 2025, 45)
+        self._grade(self.courses[5], 2025, 75)
+
+        flags = {**settings.MVP_CONFIG, "policy_activation": True, "open_academic_year": 2025}
+        with self.settings(MVP_CONFIG=flags):
+            confirm_year_end(self.record, self.years[2025], 1, 42, "fr-rec-12-complete")
+            policy_id = academic.stage_policy({
+                "version": "fr-rec-12-2025",
+                "first_year": 2025,
+                "last_year": 2025,
+                "authority_ref": "decree-167-base",
+                "rules": {"pass_mark": 60, "eligible_session_orders": [1], "include_missing_attempts": False,
+                          "promotion_limit": 4, "assistance": []},
+            }, actor=42)
+            academic.activate_policy(policy_id, 42, "decree-167-base")
+            operations.dispatch_events()
+
+            # 1) Unauthorized actor cannot set, inspect, or revoke overrides.
+            for cmd in (
+                "/promotion_override 2025 6 SCOPED_167 decree-167-sc depts=CS years=1",
+                "/promotion_overrides 2025",
+                f"/carried_overrides {self.record}",
+            ):
+                with self.assertRaises(Rejected):
+                    telegram.command(999, cmd)
+
+            # 2) Scoped /promotion_override via Telegram applies cleanly & shows up in /promotion_overrides.
+            out_set = telegram.command(42, "/promotion_override 2025 6 SCOPED_167 decree-167-sc depts=CS years=1")
+            self.assertIn("تم تسجيل تعديل حد الحمل السنوي", out_set)
+            operations.dispatch_events()
+            promoted = one("""
+                SELECT result FROM faheem_mvp.annual_academic_evaluations
+                WHERE academic_record_id=%s AND academic_year_id=%s
+            """, (self.record, self.years[2025]))["result"]
+            self.assertEqual("promoted", promoted["promotion"])
+            self.assertEqual(6, promoted["promotion_override"]["override_limit"])
+            self.assertEqual("decree-167-sc", promoted["promotion_override"]["evidence_ref"])
+
+            listing = telegram.command(42, "/promotion_overrides 2025")
+            self.assertIn("decree-167-sc", listing)
+            self.assertIn("SCOPED_167", listing)
+            ov_rows = academic.promotion_overrides(42, year=2025)
+            self.assertEqual(["CS"], ov_rows[0]["departments"])
+            self.assertEqual([1], ov_rows[0]["study_years"])
+            ov_id = ov_rows[0]["id"]
+
+            # 3) /revoke_promotion_override restores default limit=4 and invalidates cleanly.
+            out_rev = telegram.command(42, f"/revoke_promotion_override {ov_id} REVOKE_TEST decree-167-rev")
+            self.assertIn("تم إلغاء تعديل حد الحمل السنوي", out_rev)
+            operations.dispatch_events()
+            reverted = one("""
+                SELECT result FROM faheem_mvp.annual_academic_evaluations
+                WHERE academic_record_id=%s AND academic_year_id=%s
+            """, (self.record, self.years[2025]))["result"]
+            self.assertEqual("fail", reverted["promotion"])
+            self.assertEqual(4, reverted["promotion_limit_used"])
+            self.assertIsNone(reverted["promotion_override"])
+
+            # 4) /carried_override accepts alphanumeric reason (DECREE_167_REVIEW), returns entry ID,
+            #    preserves mark=45, handles no-op cleanly, and feeds redacted /carried_overrides ledger.
+            cov_out = telegram.command(
+                42, f"/carried_override {self.record} {self.years[2025]} {self.courses[0]} remove DECREE_167_REVIEW doc-167-c0"
+            )
+            self.assertIn("تم تسجيل التعديل (", cov_out)
+            operations.dispatch_events()
+            noop_out = telegram.command(
+                42, f"/carried_override {self.record} {self.years[2025]} {self.courses[0]} remove DECREE_167_REVIEW doc-167-c0"
+            )
+            self.assertIn("لم تتغير حالة المقرر", noop_out)
+            carried_ledger = telegram.command(42, f"/carried_overrides {self.record}")
+            self.assertIn("DECREE_167_REVIEW", carried_ledger)
+            self.assertIn("doc-167-c0", carried_ledger)
+            mark_row = one("""
+                SELECT g.final_mark FROM faheem_mvp.current_grades g
+                WHERE g.academic_record_id=%s AND g.scope_id=%s
+            """, (self.record, self.scopes[(self.courses[0], 2025)]))
+            self.assertEqual(45, mark_row["final_mark"])
+
+            # 5) Disabled policy_activation fails closed (503) rather than 403 on set_carried_override.
+            with self.settings(MVP_CONFIG={**flags, "policy_activation": False}):
+                with self.assertRaises(Rejected) as disabled:
+                    academic.set_carried_override(42, self.record, self.years[2025], self.courses[1], False, "DECREE_167_REVIEW", "doc-disabled")
+                self.assertEqual(503, disabled.exception.status)
+
+    def test_fr_doc_03_report_html_pdf_and_telegram_chart_delivery(self):
+        import json
+        from types import SimpleNamespace
+        from .. import reports
+
+        self._grade(self.courses[0], 2024, 62)
+        self._grade(self.courses[1], 2025, 88)
+        flags = {**settings.MVP_CONFIG, "academic_reads": True, "pdf_renderer": "weasyprint", "telegram_token": "tg-token"}
+        with self.settings(MVP_CONFIG=flags):
+            account = insert(
+                "student_accounts",
+                {"phone": "0912345611", "display_name": "DOC03 Student",
+                 "phone_evidence_ref": "fr-doc-03-phone", "password_hash": "unused"},
+                returning="id",
+            )
+            insert("academic_account_links", {
+                "account_id": account, "academic_record_id": self.record, "evidence_ref": "fr-doc-03-link",
+            })
+            insert("telegram_bindings", {"account_id": account, "telegram_id": 611})
+            token = _new_session(account)
+            session = self.client.session
+            session["student_token"] = token
+            session.save()
+
+            # 1) HTML /report includes SVG namespace, BiDi-isolated labels, print-color-adjust, polyline chart, and summary table.
+            html_resp = self.client.get("/report")
+            self.assertEqual(200, html_resp.status_code)
+            html_body = html_resp.content.decode()
+            self.assertIn('xmlns="http://www.w3.org/2000/svg"', html_body)
+            self.assertIn('class="progress-chart"', html_body)
+            self.assertIn("direction: ltr; unicode-bidi: isolate;", html_body)
+            self.assertIn("print-color-adjust: exact;", html_body)
+            self.assertIn("<polyline", html_body)
+            self.assertIn("+26.00%", html_body)
+
+            # 2) GET /report?pdf=1 passes identical chart markup to pdf_renderer and serves application/pdf bytes.
+            captured_html = []
+
+            def fake_run(cmd, *, input=b"", **kwargs):
+                captured_html.append(input.decode("utf-8"))
+                return SimpleNamespace(stdout=b"%PDF-1.7\n%synthetic-chart-pdf\n")
+
+            with patch("apps.mvp.web_urls.subprocess.run", side_effect=fake_run):
+                pdf_resp = self.client.get("/report", {"pdf": "1"})
+                self.assertEqual(200, pdf_resp.status_code)
+                self.assertEqual("application/pdf", pdf_resp["Content-Type"])
+                self.assertTrue(pdf_resp.content.startswith(b"%PDF-"))
+                self.assertEqual(1, len(captured_html))
+                self.assertIn('xmlns="http://www.w3.org/2000/svg"', captured_html[0])
+                self.assertIn("<polyline", captured_html[0])
+                self.assertIn("62.00%", captured_html[0])
+                self.assertIn("88.00%", captured_html[0])
+
+                # 3) Single-course notice (?pdf=1 on scope) keeps single notice uncluttered (no multi-year progress chart).
+                scope_id = self.scopes[(self.courses[1], 2025)]
+                single_resp = self.client.get(f"/report/{scope_id}", {"pdf": "1"})
+                self.assertEqual(200, single_resp.status_code)
+                self.assertNotIn('class="progress-chart"', captured_html[1])
+
+                # 4) Async Telegram transcript delivery renders SVG chart into queued PDF and marks report sent.
+                queued = self.client.post(
+                    "/api/v1/student/reports",
+                    data=json.dumps({}),
+                    content_type="application/json",
+                    HTTP_AUTHORIZATION=f"Bearer {token}",
+                )
+                self.assertEqual(202, queued.status_code)
+                report_id = queued.json()["id"]
+                delivered = []
+
+                def send_doc(chat_id, body):
+                    delivered.append((chat_id, body))
+                    return "sent"
+
+                reports.process_reports(send_doc)
+                self.assertEqual(1, len(delivered))
+                self.assertEqual(611, delivered[0][0])
+                self.assertTrue(delivered[0][1].startswith(b"%PDF-"))
+                self.assertIn('class="progress-chart"', captured_html[2])
+                self.assertIn("<polyline", captured_html[2])
+                self.assertEqual("sent", reports.report_status(account, report_id)["state"])

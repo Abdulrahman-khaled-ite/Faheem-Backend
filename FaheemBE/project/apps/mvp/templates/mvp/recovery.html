@@ -28,5 +28,26 @@
             <button type="submit">حفظ كلمة المرور</button>
         </form>
     </section>
+    {% if lost_chat_enabled %}
+        <section class="sheet">
+            <h2>استعادة الحساب عند فقدان محادثة تيليغرام</h2>
+            <form method="post" action="{% url 'student_lost_chat_challenge' %}">
+                {% csrf_token %}
+                <label for="lost-chat-phone">رقم الهاتف السوري</label>
+                <input id="lost-chat-phone" name="phone" type="tel" autocomplete="username" dir="ltr" maxlength="15" value="{{ lost_chat_pending.phone }}" required>
+                <button type="submit">بدء التحقق من ملكية الرقم</button>
+            </form>
+            {% if lost_chat_pending %}
+                <form method="post" action="{% url 'student_lost_chat_reset' %}">
+                    {% csrf_token %}
+                    <label for="lost-chat-proof">رمز إثبات ملكية الهاتف</label>
+                    <input id="lost-chat-proof" name="proof" dir="ltr" autocomplete="one-time-code" maxlength="150" required>
+                    <label for="lost-chat-password">كلمة المرور الجديدة</label>
+                    <input id="lost-chat-password" name="password" type="password" autocomplete="new-password" minlength="12" required>
+                    <button type="submit">إلغاء الربط السابق وتعيين كلمة مرور جديدة</button>
+                </form>
+            {% endif %}
+        </section>
+    {% endif %}
 </div>
 {% endblock %}
