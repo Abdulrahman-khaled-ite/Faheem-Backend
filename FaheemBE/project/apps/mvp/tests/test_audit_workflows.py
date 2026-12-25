@@ -885,6 +885,109 @@ class AuditWorkflowTest(PublicationFixture, TestCase):
         self.assertEqual(0, one("SELECT count(*) AS total FROM faheem_mvp.student_sessions WHERE account_id=%s", (self.account,))["total"])
         self.assertEqual(0, one("SELECT count(*) AS total FROM faheem_mvp.telegram_callbacks WHERE telegram_id=42")["total"])
 
+    def test_owner_admin_lifecycle_bootstrap_scopes_disable_audit_and_alert_blocking(self):
+        from io import StringIO
+        from django.core.management import CommandError
+        from ..operations import dispatch_events, send_alerts
+
+        execute("DELETE FROM faheem_mvp.security_audit")
+        execute("DELETE FROM faheem_mvp.telegram_admins")
+        owner_primary = 6370313507
+        owner_secondary = 752900071
+
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "admin_bootstrap": False}):
+            with self.assertRaises(CommandError):
+                call_command("mvp", "bootstrap-admin", str(owner_primary), "owner:abd404404:2026-12-25")
+
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "admin_bootstrap": True}):
+            call_command("mvp", "bootstrap-admin", str(owner_primary), "owner:abd404404:2026-12-25")
+            with self.assertRaises(CommandError):
+                call_command("mvp", "bootstrap-admin", str(owner_secondary), "owner:khalidsinan:2026-12-25")
+
+        command(owner_primary, f"/admin {owner_secondary} operations,publication,policy,identity,content,alerts")
+        out = StringIO()
+        call_command("mvp", "admin-status", stdout=out)
+        inventory = json.loads(out.getvalue())
+        self.assertEqual(2, len(inventory["admins"]))
+        by_id = {row["telegram_id"]: row for row in inventory["admins"]}
+        self.assertEqual("super_admin", by_id[owner_primary]["role"])
+        self.assertEqual("admin", by_id[owner_secondary]["role"])
+        self.assertEqual(
+            {"operations", "publication", "policy", "identity", "content", "alerts"},
+            set(by_id[owner_secondary]["scopes"]),
+        )
+        self.assertIn("الحسابات المسجّلة", command(owner_secondary, "/stats"))
+
+        # Scoped admin cannot escalate, modify super_admin, or enroll recovery approvers.
+        with self.assertRaises(Rejected):
+            command(owner_secondary, f"/admin {owner_primary} disable")
+        with self.assertRaises(Rejected):
+            command(owner_secondary, "/recovery_approver 999 enable appr-unauth")
+
+        # Narrowing scopes revokes dropped scope and purges unconsumed callbacks.
+        callback_token(owner_secondary, "/stats")
+        self.assertEqual(1, one("SELECT count(*) AS total FROM faheem_mvp.telegram_callbacks WHERE telegram_id=%s", (owner_secondary,))["total"])
+        command(owner_primary, f"/admin {owner_secondary} content,alerts")
+        self.assertEqual(0, one("SELECT count(*) AS total FROM faheem_mvp.telegram_callbacks WHERE telegram_id=%s", (owner_secondary,))["total"])
+        with self.assertRaises(Rejected):
+            command(owner_secondary, "/stats")
+
+        # Disabling suspends access, clears scopes, and prevents receiving pending/new admin alerts.
+        emit("AdministrativeNotificationRequired", "owner-disable-alert", {"code": "DRIVE_SCAN_DELAYED"})
+        send = Mock(return_value="sent")
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "alert_window_minutes": 10}):
+            dispatch_events()
+            command(owner_primary, f"/admin {owner_secondary} disable")
+            execute("UPDATE faheem_mvp.notification_attempts SET updated_at=now()-interval '15 minutes' WHERE telegram_id=%s", (owner_secondary,))
+            send_alerts(send)
+        self.assertNotIn(owner_secondary, [c.args[0] for c in send.call_args_list])
+        row = one("SELECT active,scopes FROM faheem_mvp.telegram_admins WHERE telegram_id=%s", (owner_secondary,))
+        self.assertFalse(row["active"])
+        self.assertEqual([], row["scopes"])
+        with self.assertRaises(Rejected):
+            command(owner_secondary, "/moderation")
+
+        audit_log = command(owner_primary, "/audit")
+        self.assertIn("super_admin_bootstrapped", audit_log)
+        self.assertIn("admin_permissions_changed", audit_log)
+
+    def test_co_owners_bootstrap_from_manifest_and_shared_super_admin_authority(self):
+        from io import StringIO
+        from django.core.management import CommandError
+
+        execute("DELETE FROM faheem_mvp.security_audit")
+        execute("DELETE FROM faheem_mvp.telegram_admins")
+        manifest = Path(settings.BASE_DIR).parents[1] / "deploy" / "admins" / "owners.json"
+        self.assertTrue(manifest.is_file())
+
+        with self.settings(MVP_CONFIG={**settings.MVP_CONFIG, "admin_bootstrap": True}):
+            dry_out = StringIO()
+            call_command("mvp", "bootstrap-owners", str(manifest), "--dry-run", stdout=dry_out)
+            self.assertEqual(True, json.loads(dry_out.getvalue())["dry_run"])
+            self.assertIsNone(one("SELECT 1 FROM faheem_mvp.telegram_admins LIMIT 1"))
+
+            live_out = StringIO()
+            call_command("mvp", "bootstrap-owners", str(manifest), stdout=live_out)
+            live_data = json.loads(live_out.getvalue())
+            self.assertEqual([6370313507, 752900071], live_data["super_admins"])
+            with self.assertRaises(CommandError):
+                call_command("mvp", "bootstrap-owners", str(manifest))
+
+        # Both @abd404404 (6370313507) and @KhalidSinan (752900071) hold full super_admin authority.
+        self.assertIn("/admin TELEGRAM_ID SCOPES", command(6370313507, "/help super_admin"))
+        self.assertIn("/admin TELEGRAM_ID SCOPES", command(752900071, "/help super_admin"))
+        command(752900071, "/admin 9901 content,alerts")
+        self.assertTrue(one("SELECT active FROM faheem_mvp.telegram_admins WHERE telegram_id=9901")["active"])
+        command(6370313507, "/admin 9901 disable")
+        self.assertFalse(one("SELECT active FROM faheem_mvp.telegram_admins WHERE telegram_id=9901")["active"])
+
+        # Neither co-owner can disable the other super_admin via /admin.
+        with self.assertRaises(Rejected):
+            command(752900071, "/admin 6370313507 disable")
+        with self.assertRaises(Rejected):
+            command(6370313507, "/admin 752900071 disable")
+        self.assertIn("super_admin_bootstrapped", command(752900071, "/audit"))
+
     def test_s08_alert_aggregation_window_manual_resend_audit_and_partial_dispositions(self):
         from ..operations import dispatch_events, operation_status, resend, send_alerts
         from ..publication import emit

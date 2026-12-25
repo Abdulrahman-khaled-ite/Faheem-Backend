@@ -1,1201 +1,2062 @@
 {
-	"info": {
-		"_postman_id": "faheem-backend-api-v3-mvp",
-		"name": "Faheem (فهيم) - Backend API Collection (MVP v1 + Legacy Dev)",
-		"description": "مجموعة طلبات Postman الشاملة لواجهات REST API الخاصة بمنصة 'فهيم' (Faheem) — مبنية على Django REST/HTTP في `apps/mvp` مع مخطط PostgreSQL (`faheem_mvp`).\n\nتعتمد المجموعة على متغيرات بيئة مركزية (`{{base_url}}`, `{{student_token}}`, `{{telegram_secret}}`) لتبديل الخادم أو التوكن بنقرة واحدة.\n\nملاحظة: المجلدات 1 إلى 6 تمثل مسارات الـ MVP النشطة افتراضياً (`apps/mvp/api_urls.py`)، بينما المجلد 7 يحتوي على المسارات الموروثة القديمة المعطّلة افتراضياً ما لم يُفعّل `DEBUG=True` و `LEGACY_FAHEEM_ENABLED=True`.",
-		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
-	},
-	"variable": [
-		{
-			"key": "base_url",
-			"value": "http://127.0.0.1:8000/api/v1",
-			"type": "string"
-		},
-		{
-			"key": "student_token",
-			"value": "",
-			"type": "string"
-		},
-		{
-			"key": "telegram_secret",
-			"value": "replace-with-telegram-webhook-secret",
-			"type": "string"
-		},
-		{
-			"key": "report_id",
-			"value": "00000000-0000-0000-0000-000000000001",
-			"type": "string"
-		},
-		{
-			"key": "entry_id",
-			"value": "00000000-0000-0000-0000-000000000001",
-			"type": "string"
-		},
-		{
-			"key": "material_id",
-			"value": "00000000-0000-0000-0000-000000000001",
-			"type": "string"
-		},
-		{
-			"key": "guide_id",
-			"value": "00000000-0000-0000-0000-000000000001",
-			"type": "string"
-		}
-	],
-	"item": [
-		{
-			"name": "1. Health & Telegram Webhook (MVP)",
-			"item": [
-				{
-					"name": "Health Readiness Check",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/health/ready",
-							"host": ["{{base_url}}"],
-							"path": ["health", "ready"]
-						},
-						"description": "يتحقق من جاهزية PostgreSQL وتطبيق مايجريشنز `mvp` (يرجع 200 `{status: ready}` أو 503)."
-					},
-					"response": []
-				},
-				{
-					"name": "Telegram Webhook Receiver (MVP)",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "X-Telegram-Bot-Api-Secret-Token", "value": "{{telegram_secret}}", "description": "رمز الحماية المطابق لـ TELEGRAM_WEBHOOK_SECRET"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"update_id\": 10001,\n    \"message\": {\n        \"message_id\": 50,\n        \"from\": {\n            \"id\": 123456789,\n            \"is_bot\": false,\n            \"first_name\": \"أحمد\",\n            \"username\": \"ahmad_student\"\n        },\n        \"chat\": {\n            \"id\": 123456789,\n            \"type\": \"private\"\n        },\n        \"date\": 1732000000,\n        \"text\": \"/start\"\n    }\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/telegram/webhook",
-							"host": ["{{base_url}}"],
-							"path": ["telegram", "webhook"]
-						},
-						"description": "استقبال تحديثات Telegram في مسار الـ MVP النشط (يدعم `/telegram/webhook` و `/telegram/webhook/`)."
-					},
-					"response": []
-				}
-			]
-		},
-		{
-			"name": "2. Auth & Recovery (MVP)",
-			"item": [
-				{
-					"name": "Request Registration Challenge",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"phone\": \"0912345678\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/auth/registration/challenge",
-							"host": ["{{base_url}}"],
-							"path": ["auth", "registration", "challenge"]
-						},
-						"description": "طلب تحدي إثبات التسجيل قبل إنشاء حساب طالب جديد (يرجع 202 مع challenge بطول 64-hex)."
-					},
-					"response": []
-				},
-				{
-					"name": "Preview Pre-activation Claim Candidates",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"phone\": \"0912345678\",\n    \"challenge\": \"0000000000000000000000000000000000000000000000000000000000000000\",\n    \"proof\": \"\",\n    \"name\": \"محمد أحمد العلي\",\n    \"year\": 2025,\n    \"university_id\": \"\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/auth/registration/candidates",
-							"host": ["{{base_url}}"],
-							"path": ["auth", "registration", "candidates"]
-						},
-						"description": "معاينة مرشحي السجل الرسمي قبل إتمام التسجيل بعد التحقق من الهاتف، مع إرجاع رموز اختيار خاصة بالتحدي."
-					},
-					"response": []
-				},
-				{
-					"name": "Register Student Account",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"phone\": \"0912345678\",\n    \"name\": \"محمد أحمد العلي\",\n    \"password\": \"StrongPassword123\",\n    \"challenge\": \"0000000000000000000000000000000000000000000000000000000000000000\",\n    \"proof\": \"\",\n    \"record_mode\": \"provisional\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/auth/registration",
-							"host": ["{{base_url}}"],
-							"path": ["auth", "registration"]
-						},
-						"description": "إكمال إنشاء حساب الطالب (كلمة المرور 12-72 محرفاً) واستلام Bearer Token."
-					},
-					"response": []
-				},
-				{
-					"name": "Login",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"phone\": \"0912345678\",\n    \"password\": \"StrongPassword123\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/auth/login",
-							"host": ["{{base_url}}"],
-							"path": ["auth", "login"]
-						},
-						"description": "تسجيل الدخول والحصول على Bearer Token للحساب."
-					},
-					"response": []
-				},
-				{
-					"name": "Logout",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/auth/logout",
-							"host": ["{{base_url}}"],
-							"path": ["auth", "logout"]
-						},
-						"description": "إلغاء جلسة الـ Bearer Token الحالية (يرجع 204)."
-					},
-					"response": []
-				},
-				{
-					"name": "Request Account Recovery",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"phone\": \"0912345678\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/auth/recovery",
-							"host": ["{{base_url}}"],
-							"path": ["auth", "recovery"]
-						},
-						"description": "بدء استعادة الحساب عبر الهاتف المرتبط (يرجع 204)."
-					},
-					"response": []
-				},
-				{
-					"name": "Reset Password With Recovery Token",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"token\": \"0000000000000000000000000000000000000000000000000000000000000000\",\n    \"password\": \"NewStrongPassword123\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/auth/recovery/reset",
-							"host": ["{{base_url}}"],
-							"path": ["auth", "recovery", "reset"]
-						},
-						"description": "إعادة تعيين كلمة المرور باستخدام رمز الاستعادة (64-hex)."
-					},
-					"response": []
-				},
-				{
-					"name": "Change Password",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"current_password\": \"StrongPassword123\",\n    \"password\": \"UpdatedStrongPassword123\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/auth/password",
-							"host": ["{{base_url}}"],
-							"path": ["auth", "password"]
-						},
-						"description": "تغيير كلمة المرور للمستخدم المصادق عليه."
-					},
-					"response": []
-				}
-			]
-		},
-		{
-			"name": "3. Student Profile, Telegram & Claims (MVP)",
-			"item": [
-				{
-					"name": "Get Student Profile",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/student/profile",
-							"host": ["{{base_url}}"],
-							"path": ["student", "profile"]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Issue Telegram Binding Code",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/student/telegram-code",
-							"host": ["{{base_url}}"],
-							"path": ["student", "telegram-code"]
-						},
-						"description": "توليد رمز ربط لمرة واحدة لاستخدامه داخل بوت تليغرام."
-					},
-					"response": []
-				},
-				{
-					"name": "Unbind Telegram Account",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"password\": \"StrongPassword123\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/student/telegram-unbind",
-							"host": ["{{base_url}}"],
-							"path": ["student", "telegram-unbind"]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Submit Academic Claim Code",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"code\": \"0000000000000000000000000000000000000000000000000000000000000000\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/student/claims",
-							"host": ["{{base_url}}"],
-							"path": ["student", "claims"]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Create Provisional Academic Record",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"name\": \"محمد أحمد العلي\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/student/claims/provisional",
-							"host": ["{{base_url}}"],
-							"path": ["student", "claims", "provisional"]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "List Claim Candidates",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"year\": 2025,\n    \"university_id\": \"20250001\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/student/claims/candidates",
-							"host": ["{{base_url}}"],
-							"path": ["student", "claims", "candidates"]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Select Claim Candidate",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"candidate\": \"0000000000000000000000000000000000000000000000000000000000000000\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/student/claims/select",
-							"host": ["{{base_url}}"],
-							"path": ["student", "claims", "select"]
-						}
-					},
-					"response": []
-				}
-			]
-		},
-		{
-			"name": "4. Results, Directory & Reports (MVP)",
-			"item": [
-				{
-					"name": "Get Student Results",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/student/results?page=1",
-							"host": ["{{base_url}}"],
-							"path": ["student", "results"],
-							"query": [
-								{"key": "course_id", "value": "", "disabled": true},
-								{"key": "academic_year_id", "value": "", "disabled": true},
-								{"key": "page", "value": "1"}
-							]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Download Official Marks Source",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"}
-						],
-						"url": {
-							"raw": "{{base_url}}/student/results/1/source",
-							"host": ["{{base_url}}"],
-							"path": ["student", "results", "1", "source"]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Request Student Report",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"scope\": 1\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/student/reports",
-							"host": ["{{base_url}}"],
-							"path": ["student", "reports"]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Get Student Report Status",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/student/reports/{{report_id}}",
-							"host": ["{{base_url}}"],
-							"path": ["student", "reports", "{{report_id}}"]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Student Record Search (GET)",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/student/record-search?name=&page=1",
-							"host": ["{{base_url}}"],
-							"path": ["student", "record-search"],
-							"query": [
-								{"key": "name", "value": ""},
-								{"key": "academic_year_id", "value": "", "disabled": true},
-								{"key": "exam_number", "value": "", "disabled": true},
-								{"key": "course_id", "value": "", "disabled": true},
-								{"key": "page", "value": "1"}
-							]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Student Directory Search (POST)",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"name\": \"محمد\",\n    \"page\": 1\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/student/directory-search",
-							"host": ["{{base_url}}"],
-							"path": ["student", "directory-search"]
-						}
-					},
-					"response": []
-				}
-			]
-		},
-		{
-			"name": "5. Courses, Study Tips & Contributions (MVP)",
-			"item": [
-				{
-					"name": "List Courses (Public)",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/courses?q=",
-							"host": ["{{base_url}}"],
-							"path": ["courses"],
-							"query": [
-								{"key": "q", "value": ""}
-							]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "List Course Resources",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/courses/1/resources?page=1",
-							"host": ["{{base_url}}"],
-							"path": ["courses", "1", "resources"],
-							"query": [
-								{"key": "academic_year_id", "value": "", "disabled": true},
-								{"key": "q", "value": "", "disabled": true},
-								{"key": "page", "value": "1"}
-							]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "List Course Guide Assessments",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/courses/1/guide-assessments",
-							"host": ["{{base_url}}"],
-							"path": ["courses", "1", "guide-assessments"]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "List Course Study Tips",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/courses/1/study-tips",
-							"host": ["{{base_url}}"],
-							"path": ["courses", "1", "study-tips"]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "List My Study Tips",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/student/study-tips",
-							"host": ["{{base_url}}"],
-							"path": ["student", "study-tips"]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Create Study Tip Draft",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"course\": 1,\n    \"year\": 2025,\n    \"rights\": \"author_cc_by\",\n    \"title\": \"ملخص نصائح دراسة المقرر\",\n    \"body\": \"نصيحة دراسية منظمة لطلاب المقرر...\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/student/study-tips/draft",
-							"host": ["{{base_url}}"],
-							"path": ["student", "study-tips", "draft"]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Edit or Submit Study Tip Draft",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"action\": \"submit\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/student/study-tips/{{entry_id}}",
-							"host": ["{{base_url}}"],
-							"path": ["student", "study-tips", "{{entry_id}}"]
-						},
-						"description": "يدعم `{\"action\": \"edit\", \"title\": \"...\", \"body\": \"...\"}` أو `{\"action\": \"submit\"}`."
-					},
-					"response": []
-				},
-				{
-					"name": "List My Contributions",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/student/contributions?page=1",
-							"host": ["{{base_url}}"],
-							"path": ["student", "contributions"],
-							"query": [
-								{"key": "page", "value": "1"}
-							]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Get Contribution Detail",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/student/contributions/{{entry_id}}",
-							"host": ["{{base_url}}"],
-							"path": ["student", "contributions", "{{entry_id}}"]
-						}
-					},
-					"response": []
-				}
-			]
-		},
-		{
-			"name": "6. Library, Rankings & Guides (MVP)",
-			"item": [
-				{
-					"name": "Get Student Rankings",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/rankings?scope=overall&details=false",
-							"host": ["{{base_url}}"],
-							"path": ["rankings"],
-							"query": [
-								{"key": "scope", "value": "overall", "description": "course | study_year | department | overall"},
-								{"key": "key", "value": "", "disabled": true},
-								{"key": "details", "value": "false"}
-							]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Search Library Materials",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/library?page=1",
-							"host": ["{{base_url}}"],
-							"path": ["library"],
-							"query": [
-								{"key": "course_id", "value": "", "disabled": true},
-								{"key": "academic_year_id", "value": "", "disabled": true},
-								{"key": "study_year", "value": "", "disabled": true},
-								{"key": "q", "value": "", "disabled": true},
-								{"key": "page", "value": "1"},
-								{"key": "archive", "value": "", "disabled": true},
-								{"key": "department", "value": "", "disabled": true},
-								{"key": "semester", "value": "", "disabled": true},
-								{"key": "category", "value": "", "description": "lecture | slides | exercise | reference | summary", "disabled": true}
-							]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Get Library Navigation Tree",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/library/navigation",
-							"host": ["{{base_url}}"],
-							"path": ["library", "navigation"],
-							"query": [
-								{"key": "course_id", "value": "", "disabled": true},
-								{"key": "academic_year_id", "value": "", "disabled": true},
-								{"key": "study_year", "value": "", "disabled": true},
-								{"key": "archive", "value": "", "disabled": true},
-								{"key": "department", "value": "", "disabled": true},
-								{"key": "semester", "value": "", "disabled": true},
-								{"key": "category", "value": "", "disabled": true}
-							]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "List Library Software",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/library/software?page=1",
-							"host": ["{{base_url}}"],
-							"path": ["library", "software"],
-							"query": [
-								{"key": "course_id", "value": "", "disabled": true},
-								{"key": "q", "value": "", "disabled": true},
-								{"key": "page", "value": "1"}
-							]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Download or Preview Material",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"}
-						],
-						"url": {
-							"raw": "{{base_url}}/library/{{material_id}}?preview=1",
-							"host": ["{{base_url}}"],
-							"path": ["library", "{{material_id}}"],
-							"query": [
-								{"key": "preview", "value": "1"}
-							]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Report Library Material",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"reason\": \"incorrect\"\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/library/{{material_id}}/report",
-							"host": ["{{base_url}}"],
-							"path": ["library", "{{material_id}}", "report"]
-						},
-						"description": "القيم المدعومة لحقل `reason`: `rights`, `incorrect`, `privacy`, `other`."
-					},
-					"response": []
-				},
-				{
-					"name": "Request Zanqa Study Guide",
-					"request": {
-						"method": "POST",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Content-Type", "value": "application/json"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n    \"course_id\": 1,\n    \"topic\": \"مراجعة شاملة قبل الامتحان\",\n    \"scope\": 1,\n    \"minutes\": 30\n}"
-						},
-						"url": {
-							"raw": "{{base_url}}/guides",
-							"host": ["{{base_url}}"],
-							"path": ["guides"]
-						}
-					},
-					"response": []
-				},
-				{
-					"name": "Get Zanqa Guide Result",
-					"request": {
-						"method": "GET",
-						"header": [
-							{"key": "Authorization", "value": "Bearer {{student_token}}"},
-							{"key": "Accept", "value": "application/json"}
-						],
-						"url": {
-							"raw": "{{base_url}}/guides/{{guide_id}}",
-							"host": ["{{base_url}}"],
-							"path": ["guides", "{{guide_id}}"]
-						}
-					},
-					"response": []
-				}
-			]
-		},
-		{
-			"name": "7. Legacy Dev Routes (DEBUG=True & LEGACY_FAHEEM_ENABLED=True)",
-			"description": "مسارات التطبيقات الموروثة (`apps/api`) المحمية ببوابة `LEGACY_FAHEEM_ENABLED=True` و `DEBUG=True` للتوافق أثناء التطوير المحلي فقط.",
-			"item": [
-				{
-					"name": "7.1 النواة الأكاديمية والعلامات (Academic Core)",
-					"item": [
-						{
-							"name": "استعراض السجلات الأكاديمية (Academic Records)",
-							"request": {
-								"method": "GET",
-								"header": [
-									{"key": "Accept", "value": "application/json"}
-								],
-								"url": {
-									"raw": "{{base_url}}/academic/records/?search=",
-									"host": ["{{base_url}}"],
-									"path": ["academic", "records", ""],
-									"query": [
-										{"key": "search", "value": "", "description": "بحث بالاسم أو الرقم الجامعي"}
-									]
-								},
-								"description": "جلب قائمة السجلات الأكاديمية للطلاب مع إمكانية البحث."
-							},
-							"response": []
-						},
-						{
-							"name": "إنشاء سجل أكاديمي جديد (Create Record)",
-							"request": {
-								"method": "POST",
-								"header": [
-									{"key": "Content-Type", "value": "application/json"},
-									{"key": "Accept", "value": "application/json"}
-								],
-								"body": {
-									"mode": "raw",
-									"raw": "{\n    \"official_name\": \"محمد أحمد العلي\",\n    \"normalized_name\": \"محمد احمد العلي\",\n    \"university_id\": \"ite_2024_0145\"\n}"
-								},
-								"url": {
-									"raw": "{{base_url}}/academic/records/",
-									"host": ["{{base_url}}"],
-									"path": ["academic", "records", ""]
-								}
-							},
-							"response": []
-						},
-						{
-							"name": "جلب علامات طالب محدد (Student Grades)",
-							"request": {
-								"method": "GET",
-								"header": [
-									{"key": "Accept", "value": "application/json"}
-								],
-								"url": {
-									"raw": "{{base_url}}/academic/records/1/grades/",
-									"host": ["{{base_url}}"],
-									"path": ["academic", "records", "1", "grades", ""]
-								},
-								"description": "عرض كافة العلامات المنشورة رسمياً لطالب محدد بمعرفه الداخلي."
-							},
-							"response": []
-						},
-						{
-							"name": "استعراض المقررات الدراسية (Courses)",
-							"request": {
-								"method": "GET",
-								"header": [
-									{"key": "Accept", "value": "application/json"}
-								],
-								"url": {
-									"raw": "{{base_url}}/academic/courses/?original_study_year=1&department=عام&semester=1",
-									"host": ["{{base_url}}"],
-									"path": ["academic", "courses", ""],
-									"query": [
-										{"key": "original_study_year", "value": "1", "description": "السنة الدراسية (1-5)"},
-										{"key": "department", "value": "عام", "description": "الاختصاص (عام / برمجيات / ذكاء / شبكات)"},
-										{"key": "semester", "value": "1", "description": "الفصل الدراسي (1 أو 2)"}
-									]
-								}
-							},
-							"response": []
-						},
-						{
-							"name": "استعراض السنوات الأكاديمية (Academic Years)",
-							"request": {
-								"method": "GET",
-								"header": [{"key": "Accept", "value": "application/json"}],
-								"url": {
-									"raw": "{{base_url}}/academic/years/",
-									"host": ["{{base_url}}"],
-									"path": ["academic", "years", ""]
-								}
-							},
-							"response": []
-						},
-						{
-							"name": "استعراض نطاقات النشر (Publication Scopes)",
-							"request": {
-								"method": "GET",
-								"header": [{"key": "Accept", "value": "application/json"}],
-								"url": {
-									"raw": "{{base_url}}/academic/scopes/?state=PUBLISHED",
-									"host": ["{{base_url}}"],
-									"path": ["academic", "scopes", ""],
-									"query": [
-										{"key": "state", "value": "PUBLISHED", "description": "حالة النشر (PENDING / PUBLISHED / STALE)"}
-									]
-								}
-							},
-							"response": []
-						},
-						{
-							"name": "استعراض العلامات الحالية المنشورة (Current Grades)",
-							"request": {
-								"method": "GET",
-								"header": [{"key": "Accept", "value": "application/json"}],
-								"url": {
-									"raw": "{{base_url}}/academic/grades/",
-									"host": ["{{base_url}}"],
-									"path": ["academic", "grades", ""]
-								}
-							},
-							"response": []
-						}
-					]
-				},
-				{
-					"name": "7.2 مزامنة درايف والمكتبة (Google Drive & Materials)",
-					"item": [
-						{
-							"name": "استعراض المواد والمحاضرات المفهرسة (Materials)",
-							"request": {
-								"method": "GET",
-								"header": [{"key": "Accept", "value": "application/json"}],
-								"url": {
-									"raw": "{{base_url}}/drive/materials/?study_year=1&category=محاضرات&course_name=",
-									"host": ["{{base_url}}"],
-									"path": ["drive", "materials", ""],
-									"query": [
-										{"key": "study_year", "value": "1", "description": "السنة الدراسية"},
-										{"key": "category", "value": "محاضرات", "description": "التصنيف (دورات / زنقة / سلالم / سلايدات / محاضرات / ملحق)"},
-										{"key": "course_name", "value": "", "description": "اسم المقرر"}
-									]
-								}
-							},
-							"response": []
-						},
-						{
-							"name": "استعراض ملفات درايف المسجلة (Drive Files)",
-							"request": {
-								"method": "GET",
-								"header": [{"key": "Accept", "value": "application/json"}],
-								"url": {
-									"raw": "{{base_url}}/drive/files/",
-									"host": ["{{base_url}}"],
-									"path": ["drive", "files", ""]
-								}
-							},
-							"response": []
-						},
-						{
-							"name": "استعراض إصدارات المصادر والوثائق (Source Revisions)",
-							"request": {
-								"method": "GET",
-								"header": [{"key": "Accept", "value": "application/json"}],
-								"url": {
-									"raw": "{{base_url}}/drive/revisions/",
-									"host": ["{{base_url}}"],
-									"path": ["drive", "revisions", ""]
-								}
-							},
-							"response": []
-						}
-					]
-				},
-				{
-					"name": "7.3 معالجة واستخراج العلامات (Ingestion Pipeline)",
-					"item": [
-						{
-							"name": "استعراض مهام المعالجة (Processing Jobs)",
-							"request": {
-								"method": "GET",
-								"header": [{"key": "Accept", "value": "application/json"}],
-								"url": {
-									"raw": "{{base_url}}/ingestion/jobs/?state=COMPLETED",
-									"host": ["{{base_url}}"],
-									"path": ["ingestion", "jobs", ""],
-									"query": [
-										{"key": "state", "value": "COMPLETED", "description": "PENDING / PROCESSING / COMPLETED / FAILED"}
-									]
-								}
-							},
-							"response": []
-						},
-						{
-							"name": "استعراض مرشحي المطابقة لمهمة محددة (Job Candidates)",
-							"request": {
-								"method": "GET",
-								"header": [{"key": "Accept", "value": "application/json"}],
-								"url": {
-									"raw": "{{base_url}}/ingestion/jobs/1/candidates/",
-									"host": ["{{base_url}}"],
-									"path": ["ingestion", "jobs", "1", "candidates", ""]
-								}
-							},
-							"response": []
-						},
-						{
-							"name": "إعادة تشغيل مهمة معالجة واستخراج (Trigger Job)",
-							"request": {
-								"method": "POST",
-								"header": [
-									{"key": "Content-Type", "value": "application/json"},
-									{"key": "Accept", "value": "application/json"}
-								],
-								"url": {
-									"raw": "{{base_url}}/ingestion/jobs/1/trigger/",
-									"host": ["{{base_url}}"],
-									"path": ["ingestion", "jobs", "1", "trigger", ""]
-								}
-							},
-							"response": []
-						},
-						{
-							"name": "قائمة كافة مرشحي المطابقة (All Candidates)",
-							"request": {
-								"method": "GET",
-								"header": [{"key": "Accept", "value": "application/json"}],
-								"url": {
-									"raw": "{{base_url}}/ingestion/candidates/?status=VERIFIED",
-									"host": ["{{base_url}}"],
-									"path": ["ingestion", "candidates", ""],
-									"query": [
-										{"key": "status", "value": "VERIFIED", "description": "CANDIDATE / VERIFIED / AMBIGUOUS / REJECTED"}
-									]
-								}
-							},
-							"response": []
-						}
-					]
-				},
-				{
-					"name": "7.4 واجهة بوت تليغرام (Legacy Telegram Bot API)",
-					"item": [
-						{
-							"name": "استقبال الـ Webhook القديم (Legacy Webhook)",
-							"request": {
-								"method": "POST",
-								"header": [
-									{"key": "Content-Type", "value": "application/json"},
-									{"key": "X-Telegram-Bot-Api-Secret-Token", "value": "{{telegram_secret}}", "description": "رمز الحماية السري"}
-								],
-								"body": {
-									"mode": "raw",
-									"raw": "{\n    \"update_id\": 10001,\n    \"message\": {\n        \"message_id\": 50,\n        \"from\": {\n            \"id\": 123456789,\n            \"is_bot\": false,\n            \"first_name\": \"أحمد\",\n            \"username\": \"ahmad_student\"\n        },\n        \"chat\": {\n            \"id\": 123456789,\n            \"type\": \"private\"\n        },\n        \"date\": 1732000000,\n        \"text\": \"/start\"\n    }\n}"
-								},
-								"url": {
-									"raw": "{{base_url}}/telegram/webhook/",
-									"host": ["{{base_url}}"],
-									"path": ["telegram", "webhook", ""]
-								}
-							},
-							"response": []
-						},
-						{
-							"name": "استعراض مستخدمي تليغرام (Telegram Users)",
-							"request": {
-								"method": "GET",
-								"header": [{"key": "Accept", "value": "application/json"}],
-								"url": {
-									"raw": "{{base_url}}/telegram/users/",
-									"host": ["{{base_url}}"],
-									"path": ["telegram", "users", ""]
-								}
-							},
-							"response": []
-						},
-						{
-							"name": "استعراض طلبات ربط الحسابات (Student Claims)",
-							"request": {
-								"method": "GET",
-								"header": [{"key": "Accept", "value": "application/json"}],
-								"url": {
-									"raw": "{{base_url}}/telegram/claims/?status=PENDING",
-									"host": ["{{base_url}}"],
-									"path": ["telegram", "claims", ""],
-									"query": [
-										{"key": "status", "value": "PENDING", "description": "PENDING / APPROVED / REJECTED"}
-									]
-								}
-							},
-							"response": []
-						}
-					]
-				},
-				{
-					"name": "7.5 الصندوق الصادر والعمليات (Legacy Operations & Outbox)",
-					"item": [
-						{
-							"name": "استعراض أحداث الصندوق الصادر (Outbox Events)",
-							"request": {
-								"method": "GET",
-								"header": [{"key": "Accept", "value": "application/json"}],
-								"url": {
-									"raw": "{{base_url}}/operations/events/?delivery_state=PENDING",
-									"host": ["{{base_url}}"],
-									"path": ["operations", "events", ""],
-									"query": [
-										{"key": "delivery_state", "value": "PENDING", "description": "PENDING / PROCESSING / DELIVERED / FAILED"}
-									]
-								}
-							},
-							"response": []
-						},
-						{
-							"name": "سجل محاولات إرسال الإشعارات (Notification Attempts)",
-							"request": {
-								"method": "GET",
-								"header": [{"key": "Accept", "value": "application/json"}],
-								"url": {
-									"raw": "{{base_url}}/operations/notifications/",
-									"host": ["{{base_url}}"],
-									"path": ["operations", "notifications", ""]
-								}
-							},
-							"response": []
-						}
-					]
-				}
-			]
-		}
-	]
+  "info": {
+    "_postman_id": "faheem-mvp-v1-complete-collection",
+    "name": "Faheem (فهيم) — Complete MVP API Collection (v1)",
+    "description": "مجموعة طلبات API الشاملة والرسمية لمنصة فهيم (`apps/mvp/api_urls.py` + `/up`).\n\n• لتبديل عنوان السيرفر (محلي / Staging / إنتاج) لكل الطلبات دفعة واحدة، عدّل متغيراً واحداً فقط في تبويب Variables: `base_url`.\n• جميع الطلبات ممتلئة ببيانات تجريبية مطابقة لقواعد التحقق (`09xxxxxxxx`، `64-hex`، `UUID`، وأمثلة عربية).\n• عند تشغيل `Register` أو `Login` أو إنشاء تقرير/مرشد/نصيحة في Postman، يتم حفظ المتغيرات (`student_token`, `challenge_hex`, `report_id`, `entry_id`, `guide_id`) تلقائياً.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://127.0.0.1:8000",
+      "type": "string"
+    },
+    {
+      "key": "student_token",
+      "value": "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+      "type": "string"
+    },
+    {
+      "key": "telegram_secret",
+      "value": "faheem-dev-telegram-webhook-secret-2026",
+      "type": "string"
+    },
+    {
+      "key": "test_phone",
+      "value": "0951852434",
+      "type": "string"
+    },
+    {
+      "key": "test_password",
+      "value": "FaheemDemoPass#2026",
+      "type": "string"
+    },
+    {
+      "key": "challenge_hex",
+      "value": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "type": "string"
+    },
+    {
+      "key": "recovery_token_hex",
+      "value": "b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1",
+      "type": "string"
+    },
+    {
+      "key": "claim_code_hex",
+      "value": "c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2",
+      "type": "string"
+    },
+    {
+      "key": "candidate_hex",
+      "value": "d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3",
+      "type": "string"
+    },
+    {
+      "key": "course_id",
+      "value": "1",
+      "type": "string"
+    },
+    {
+      "key": "scope_id",
+      "value": "1",
+      "type": "string"
+    },
+    {
+      "key": "academic_year_id",
+      "value": "1",
+      "type": "string"
+    },
+    {
+      "key": "study_year",
+      "value": "1",
+      "type": "string"
+    },
+    {
+      "key": "report_id",
+      "value": "11111111-1111-4111-8111-111111111111",
+      "type": "string"
+    },
+    {
+      "key": "entry_id",
+      "value": "22222222-2222-4222-8222-222222222222",
+      "type": "string"
+    },
+    {
+      "key": "material_id",
+      "value": "33333333-3333-4333-8333-333333333333",
+      "type": "string"
+    },
+    {
+      "key": "guide_id",
+      "value": "44444444-4444-4444-8444-444444444444",
+      "type": "string"
+    },
+    {
+      "key": "contribution_id",
+      "value": "55555555-5555-4555-8555-555555555555",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Health & Telegram Webhook",
+      "item": [
+        {
+          "name": "Web Liveness Probe (/up)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/up",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "up"
+              ]
+            },
+            "description": "فحص حيوية خادم الويب."
+          },
+          "response": []
+        },
+        {
+          "name": "API Readiness Check (PostgreSQL)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/health/ready",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "health",
+                "ready"
+              ]
+            },
+            "description": "يتحقق من جاهزية PostgreSQL واكتمال هجرات faheem_mvp (يرجع 200 ready أو 503)."
+          },
+          "response": []
+        },
+        {
+          "name": "Telegram Webhook Receiver",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Telegram-Bot-Api-Secret-Token",
+                "value": "{{telegram_secret}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/telegram/webhook",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "telegram",
+                "webhook"
+              ]
+            },
+            "description": "استقبال تحديثات Telegram (يدعم أيضاً المسار بشرطة مائلة ختامية `/api/v1/telegram/webhook/`).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"update_id\": 10001,\n  \"message\": {\n    \"message_id\": 50,\n    \"from\": {\n      \"id\": 6370313507,\n      \"is_bot\": false,\n      \"first_name\": \"عبدالرحمن\",\n      \"username\": \"abd404404\"\n    },\n    \"chat\": {\n      \"id\": 6370313507,\n      \"type\": \"private\"\n    },\n    \"date\": 1735120000,\n    \"text\": \"/start\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "2. Auth, Registration & Recovery",
+      "item": [
+        {
+          "name": "Request Registration Challenge",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/registration/challenge",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "registration",
+                "challenge"
+              ]
+            },
+            "description": "بدء تحدي إثبات الهاتف السوري (يرجع 202 مع challenge بطول 64-hex).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"{{test_phone}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  try {",
+                  "    const data = pm.response.json();",
+                  "    if (data && data.challenge) { pm.collectionVariables.set('challenge_hex', String(data.challenge)); }",
+                  "  } catch (e) {}",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Preview Pre-activation Claim Candidates",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/registration/candidates",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "registration",
+                "candidates"
+              ]
+            },
+            "description": "معاينة المرشحين المطابقين قبل تفعيل الحساب بعد التحقق من الهاتف.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"{{test_phone}}\",\n  \"challenge\": \"{{challenge_hex}}\",\n  \"proof\": \"FH-482910\",\n  \"name\": \"محمد أحمد العلي\",\n  \"year\": 2025,\n  \"university_id\": \"202500145\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Register Student Account",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/registration",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "registration"
+              ]
+            },
+            "description": "إكمال إنشاء حساب الطالب (يرجع 201 مع Bearer token).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"{{test_phone}}\",\n  \"name\": \"محمد أحمد العلي\",\n  \"password\": \"{{test_password}}\",\n  \"challenge\": \"{{challenge_hex}}\",\n  \"proof\": \"FH-482910\",\n  \"record_mode\": \"provisional\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  try {",
+                  "    const data = pm.response.json();",
+                  "    if (data && data.token) { pm.collectionVariables.set('student_token', String(data.token)); }",
+                  "  } catch (e) {}",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Login",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/login",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "description": "تسجيل الدخول والحصول على Bearer Token.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"{{test_phone}}\",\n  \"password\": \"{{test_password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  try {",
+                  "    const data = pm.response.json();",
+                  "    if (data && data.token) { pm.collectionVariables.set('student_token', String(data.token)); }",
+                  "  } catch (e) {}",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Logout",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/logout",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "logout"
+              ]
+            },
+            "description": "إلغاء جلسة الـ Bearer Token الحالية (يرجع 204)."
+          },
+          "response": []
+        },
+        {
+          "name": "Request Account Recovery",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/recovery",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "recovery"
+              ]
+            },
+            "description": "إرسال طلب استعادة الحساب عبر محادثة تيليغرام المرتبطة (يرجع 204).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"{{test_phone}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Reset Password With Recovery Token",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/recovery/reset",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "recovery",
+                "reset"
+              ]
+            },
+            "description": "إعادة تعيين كلمة المرور برمز الاستعادة ذي الـ 64 محرفاً سداسياً.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"token\": \"{{recovery_token_hex}}\",\n  \"password\": \"FaheemNewPass#2026\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Begin Lost-Chat Recovery Challenge",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/recovery/lost-chat/challenge",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "recovery",
+                "lost-chat",
+                "challenge"
+              ]
+            },
+            "description": "بدء تحدي استعادة الحساب عند فقدان محادثة تيليغرام (يرجع 202 مع challenge).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"{{test_phone}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  try {",
+                  "    const data = pm.response.json();",
+                  "    if (data && data.challenge) { pm.collectionVariables.set('challenge_hex', String(data.challenge)); }",
+                  "  } catch (e) {}",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Complete Lost-Chat Password Reset",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/recovery/lost-chat",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "recovery",
+                "lost-chat"
+              ]
+            },
+            "description": "إتمام استعادة الحساب وتعيين كلمة مرور جديدة بعد فقدان محادثة تيليغرام.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"{{test_phone}}\",\n  \"challenge\": \"{{challenge_hex}}\",\n  \"proof\": \"FH-482910\",\n  \"password\": \"FaheemNewPass#2026\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Change Password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/password",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "password"
+              ]
+            },
+            "description": "تغيير كلمة المرور للحساب الموثق.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"current_password\": \"{{test_password}}\",\n  \"password\": \"FaheemUpdatedPass#2026\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "3. Student Profile, Telegram & Claims",
+      "item": [
+        {
+          "name": "Get Student Profile",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/profile",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "profile"
+              ]
+            },
+            "description": "عرض بيانات الحساب وحالة الربط مع السجل الأكاديمي وتيليغرام."
+          },
+          "response": []
+        },
+        {
+          "name": "Issue Telegram Binding Code",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/telegram-code",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "telegram-code"
+              ]
+            },
+            "description": "توليد رمز ربط لمرة واحدة لإرساله إلى بوت تيليغرام عبر `/bind`."
+          },
+          "response": []
+        },
+        {
+          "name": "Unbind Telegram Account",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/telegram-unbind",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "telegram-unbind"
+              ]
+            },
+            "description": "فك ارتباط تيليغرام عن حساب الطالب بعد تأكيد كلمة المرور.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"password\": \"{{test_password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Submit Academic Claim Code",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/claims",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "claims"
+              ]
+            },
+            "description": "تقديم رمز دعوة/ربط رسمي للالتحاق بسجل أكاديمي.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"code\": \"{{claim_code_hex}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Create Provisional Academic Record",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/claims/provisional",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "claims",
+                "provisional"
+              ]
+            },
+            "description": "إنشاء سجل أكاديمي مؤقت قيد المراجعة الإدارية.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"محمد أحمد العلي\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "List Claim Candidates",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/claims/candidates",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "claims",
+                "candidates"
+              ]
+            },
+            "description": "استعراض مرشحي السجل الأكاديمي المطابقين للربط.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"year\": 2025,\n  \"university_id\": \"202500145\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Select Claim Candidate",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/claims/select",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "claims",
+                "select"
+              ]
+            },
+            "description": "اختيار أحد مرشحي السجل الأكاديمي لإحالته إلى التدقيق الإداري.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"candidate\": \"{{candidate_hex}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Get Claim Status",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/claims/status",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "claims",
+                "status"
+              ]
+            },
+            "description": "الاستعلام عن حالة طلب ربط السجل الأكاديمي الحالي."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "4. Results, Directory & Reports",
+      "item": [
+        {
+          "name": "Get Student Results",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/results?course_id={{course_id}}&academic_year_id={{academic_year_id}}&page=1",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "results"
+              ],
+              "query": [
+                {
+                  "key": "course_id",
+                  "value": "{{course_id}}"
+                },
+                {
+                  "key": "academic_year_id",
+                  "value": "{{academic_year_id}}"
+                },
+                {
+                  "key": "page",
+                  "value": "1"
+                }
+              ]
+            },
+            "description": "عرض علامات الطالب وتقييماته الفصلية والسنوية."
+          },
+          "response": []
+        },
+        {
+          "name": "Download Official Marks Source PDF",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/results/{{scope_id}}/source?preview=1",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "results",
+                "{{scope_id}}",
+                "source"
+              ],
+              "query": [
+                {
+                  "key": "preview",
+                  "value": "1"
+                }
+              ]
+            },
+            "description": "تحميل أو معاينة ملف PDF الرسمي المصدر لنطاق النشر المحدد."
+          },
+          "response": []
+        },
+        {
+          "name": "Request Student Report PDF",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/reports",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "reports"
+              ]
+            },
+            "description": "طلب توليد كشف علامات/إشعار نتيجة رسمي وإرساله (يرجع 202 مع id).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"scope\": 1\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  try {",
+                  "    const data = pm.response.json();",
+                  "    if (data && data.id) { pm.collectionVariables.set('report_id', String(data.id)); }",
+                  "  } catch (e) {}",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get Student Report Status",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/reports/{{report_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "reports",
+                "{{report_id}}"
+              ]
+            },
+            "description": "الاستعلام عن حالة إرسال/توليد التقرير المطلوب."
+          },
+          "response": []
+        },
+        {
+          "name": "Student Record Search (GET)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/record-search?name=محمد&academic_year_id={{academic_year_id}}&page=1",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "record-search"
+              ],
+              "query": [
+                {
+                  "key": "name",
+                  "value": "محمد"
+                },
+                {
+                  "key": "academic_year_id",
+                  "value": "{{academic_year_id}}"
+                },
+                {
+                  "key": "page",
+                  "value": "1"
+                }
+              ]
+            },
+            "description": "بحث مقنّن في السجلات الأكاديمية مع إخفاء البيانات الحساسة."
+          },
+          "response": []
+        },
+        {
+          "name": "Student Directory Search (POST)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/directory-search",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "directory-search"
+              ]
+            },
+            "description": "بحث في دليل الطلبة للنتائج المتاحة للمسجلين.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"محمد أحمد\",\n  \"academic_year_id\": 1,\n  \"course_id\": 1,\n  \"university_id\": \"202500145\",\n  \"exam_number\": \"1042\",\n  \"page\": 1\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Public Directory Search (Visitor)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/public/directory-search",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "public",
+                "directory-search"
+              ]
+            },
+            "description": "بحث الزوار العام وفق سياسة الإفصاح المعتمدة (`U05`).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"محمد\",\n  \"academic_year_id\": 1,\n  \"page\": 1\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "5. Courses, Study Tips & Contributions",
+      "item": [
+        {
+          "name": "Search Courses (Public)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/courses?q=برمجة",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "courses"
+              ],
+              "query": [
+                {
+                  "key": "q",
+                  "value": "برمجة"
+                }
+              ]
+            },
+            "description": "البحث النصي في فهرس المقررات الرسمية (يتطلب معامل `q` غير فارغ)."
+          },
+          "response": []
+        },
+        {
+          "name": "List Course Resources",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/courses/{{course_id}}/resources?academic_year_id={{academic_year_id}}&q=محاضرة&page=1",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "courses",
+                "{{course_id}}",
+                "resources"
+              ],
+              "query": [
+                {
+                  "key": "academic_year_id",
+                  "value": "{{academic_year_id}}"
+                },
+                {
+                  "key": "q",
+                  "value": "محاضرة"
+                },
+                {
+                  "key": "page",
+                  "value": "1"
+                }
+              ]
+            },
+            "description": "استعراض الموارد التعليمية المعتمدة لمقرر محدد."
+          },
+          "response": []
+        },
+        {
+          "name": "List Course Guide Assessments",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/courses/{{course_id}}/guide-assessments",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "courses",
+                "{{course_id}}",
+                "guide-assessments"
+              ]
+            },
+            "description": "استعراض الدورات/نطاقات التقييم المعتمدة لبناء مرشد الزنقة للمقرر."
+          },
+          "response": []
+        },
+        {
+          "name": "List Course Study Tips",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/courses/{{course_id}}/study-tips",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "courses",
+                "{{course_id}}",
+                "study-tips"
+              ]
+            },
+            "description": "استعراض نصائح الدراسة المنشورة والمعتمدة للمقرر."
+          },
+          "response": []
+        },
+        {
+          "name": "List My Study Tips",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/study-tips",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "study-tips"
+              ]
+            },
+            "description": "قائمة مسودات ونصائح الطالب الخاصة."
+          },
+          "response": []
+        },
+        {
+          "name": "Create Study Tip Draft",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/study-tips/draft",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "study-tips",
+                "draft"
+              ]
+            },
+            "description": "إنشاء مسودة نصيحة دراسية خاصة بالطالب قبل إرسالها للمراجعة.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"course\": 1,\n  \"year\": 2025,\n  \"rights\": \"student:original:demo\",\n  \"title\": \"منهجية دراسة البرمجة 1\",\n  \"body\": \"ركّز على التوابع والمؤشرات وحل مسائل الدورات الثلاث الأخيرة قبل الفحص.\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  try {",
+                  "    const data = pm.response.json();",
+                  "    if (data && data.id) { pm.collectionVariables.set('entry_id', String(data.id)); }",
+                  "  } catch (e) {}",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Edit or Submit Study Tip Draft",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/study-tips/{{entry_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "study-tips",
+                "{{entry_id}}"
+              ]
+            },
+            "description": "تقديم مسودة النصيحة للمراجعة (`submit`) أو تعديلها (`edit` مع `title` و`body`).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"submit\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "List My Contributions",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/contributions?page=1",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "contributions"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                }
+              ]
+            },
+            "description": "سجل مساهمات الطالب (ملفات، نصائح، برمجيات)."
+          },
+          "response": []
+        },
+        {
+          "name": "Get Contribution Detail",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/student/contributions/{{contribution_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "student",
+                "contributions",
+                "{{contribution_id}}"
+              ]
+            },
+            "description": "تفاصيل وحالة مراجعة مساهمة محددة."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "6. Library, Software, Rankings & Zanqa Guides",
+      "item": [
+        {
+          "name": "Get Student Rankings",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/rankings?scope=overall&key=2025&details=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "rankings"
+              ],
+              "query": [
+                {
+                  "key": "scope",
+                  "value": "overall"
+                },
+                {
+                  "key": "key",
+                  "value": "2025"
+                },
+                {
+                  "key": "details",
+                  "value": "true"
+                }
+              ]
+            },
+            "description": "لوحات الترتيب (`course` | `study_year` | `department` | `overall`) مع حالة التحديث `X-Ranking-State`."
+          },
+          "response": []
+        },
+        {
+          "name": "Search Library Materials",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/library?course_id={{course_id}}&academic_year_id={{academic_year_id}}&study_year={{study_year}}&q=تحليل&category=lecture&page=1",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "library"
+              ],
+              "query": [
+                {
+                  "key": "course_id",
+                  "value": "{{course_id}}"
+                },
+                {
+                  "key": "academic_year_id",
+                  "value": "{{academic_year_id}}"
+                },
+                {
+                  "key": "study_year",
+                  "value": "{{study_year}}"
+                },
+                {
+                  "key": "q",
+                  "value": "تحليل"
+                },
+                {
+                  "key": "category",
+                  "value": "lecture"
+                },
+                {
+                  "key": "page",
+                  "value": "1"
+                }
+              ]
+            },
+            "description": "تصفح والبحث في ملفات المكتبة الأكاديمية."
+          },
+          "response": []
+        },
+        {
+          "name": "Get Library Navigation Tree",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/library/navigation?course_id={{course_id}}&archive=true",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "library",
+                "navigation"
+              ],
+              "query": [
+                {
+                  "key": "course_id",
+                  "value": "{{course_id}}"
+                },
+                {
+                  "key": "archive",
+                  "value": "true"
+                }
+              ]
+            },
+            "description": "الشجرة الهرمية المتاحة لتصفح السنوات والاختصاصات والمقررات."
+          },
+          "response": []
+        },
+        {
+          "name": "List Library Software",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/library/software?course_id={{course_id}}&q=gcc&page=1",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "library",
+                "software"
+              ],
+              "query": [
+                {
+                  "key": "course_id",
+                  "value": "{{course_id}}"
+                },
+                {
+                  "key": "q",
+                  "value": "gcc"
+                },
+                {
+                  "key": "page",
+                  "value": "1"
+                }
+              ]
+            },
+            "description": "استعراض حزم البرمجيات والأدوات الموصى بها للمقررات."
+          },
+          "response": []
+        },
+        {
+          "name": "Submit Software Guide Draft",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/library/software/draft",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "library",
+                "software",
+                "draft"
+              ]
+            },
+            "description": "اقتراح مورد برمجي من الطالب وفق القائمة البيضاء المعتمدة للمصادر.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"course_id\": 1,\n  \"title\": \"مترجم GNU GCC لمقرر البرمجة 1\",\n  \"url\": \"https://gcc.gnu.org/releases.html\",\n  \"description\": \"الأداة المعتمدة لتجربة أمثلة لغة ++C في المختبر.\",\n  \"platform\": \"Windows / Linux\",\n  \"version\": \"14.2\",\n  \"requirements\": \"64-bit OS, 2GB free space\",\n  \"academic_year\": 2025,\n  \"setup_steps\": [\n    \"تنزيل الحزمة من الرابط الرسمي المعتمد\",\n    \"إضافة المسار التنفيذي إلى PATH\",\n    \"التأكد بالأمر g++ --version\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Download or Preview Library Material",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/library/{{material_id}}?preview=1",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "library",
+                "{{material_id}}"
+              ],
+              "query": [
+                {
+                  "key": "preview",
+                  "value": "1"
+                }
+              ]
+            },
+            "description": "تحميل أو معاينة ملف مادة تعليمية PDF."
+          },
+          "response": []
+        },
+        {
+          "name": "Report Library Material",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/library/{{material_id}}/report",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "library",
+                "{{material_id}}",
+                "report"
+              ]
+            },
+            "description": "إبلاغ عن مادة تعليمية (`rights` | `incorrect` | `privacy` | `other`).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason\": \"incorrect\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Request Zanqa Study Guide",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/guides",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "guides"
+              ]
+            },
+            "description": "طلب توليد دليل مراجعة (الزنقة) من المصادر المعتمدة (يرجع 202 مع id).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"course_id\": 1,\n  \"topic\": \"مراجعة مركّزة لقواعد المعطيات والاستعلامات\",\n  \"scope\": 1,\n  \"minutes\": 45\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code >= 200 && pm.response.code < 300) {",
+                  "  try {",
+                  "    const data = pm.response.json();",
+                  "    if (data && data.id) { pm.collectionVariables.set('guide_id', String(data.id)); }",
+                  "  } catch (e) {}",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get Zanqa Guide Detail",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/guides/{{guide_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "guides",
+                "{{guide_id}}"
+              ]
+            },
+            "description": "جلب نتيجة وحالة دليل المراجعة المطلوب."
+          },
+          "response": []
+        },
+        {
+          "name": "Refresh Zanqa Guide",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{student_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/guides/{{guide_id}}/refresh",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "guides",
+                "{{guide_id}}",
+                "refresh"
+              ]
+            },
+            "description": "تحديث دليل مراجعة سابق بناءً على المصادر الأحدث (يرجع 202)."
+          },
+          "response": []
+        }
+      ]
+    }
+  ]
 }

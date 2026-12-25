@@ -6,10 +6,26 @@ from django.db import transaction
 from django.utils.timezone import now
 
 from .identity import EVIDENCE, audit
-from .support import config, execute, insert, json_value, one, require
+from .support import config, execute, insert, json_value, one, query, require
 
 
 SCOPES = {"operations", "publication", "policy", "identity", "content", "alerts"}
+
+
+def admin_inventory():
+    """Return all registered Telegram admins, recovery approvers, and open recovery requests."""
+    return {
+        "admins": query(
+            "SELECT telegram_id, role, scopes, active, created_at FROM faheem_mvp.telegram_admins ORDER BY created_at, telegram_id"
+        ),
+        "recovery_approvers": query(
+            "SELECT telegram_id, evidence_ref, active, qualified_at FROM faheem_mvp.recovery_approvers ORDER BY qualified_at, telegram_id"
+        ),
+        "pending_recoveries": query(
+            "SELECT id, old_telegram_id, new_telegram_id, evidence_ref, expires_at FROM faheem_mvp.admin_recoveries "
+            "WHERE applied_at IS NULL AND expires_at>now() ORDER BY expires_at"
+        ),
+    }
 
 
 def admin_role(actor):
@@ -28,6 +44,52 @@ def bootstrap_admin(actor, evidence):
     require(not one("SELECT 1 FROM faheem_mvp.telegram_admins LIMIT 1"), 409)
     insert("telegram_admins", {"telegram_id": actor, "role": "super_admin", "scopes": json_value([])})
     audit("super_admin_bootstrapped", None, actor, evidence)
+
+
+@transaction.atomic
+def bootstrap_owners(entries, *, dry_run=False):
+    """Atomically bootstrap one or more initial super_admin co-owners (and optional admins) from a validated list."""
+    require(config("admin_bootstrap"), 403)
+    require(isinstance(entries, list) and 1 <= len(entries) <= 10, 422, "INVALID_OWNERS_MANIFEST")
+    normalized = []
+    seen = set()
+    super_count = 0
+    for item in entries:
+        require(isinstance(item, dict), 422, "INVALID_OWNERS_MANIFEST")
+        tid = item.get("telegram_id")
+        role = item.get("role", "super_admin")
+        evidence = item.get("evidence_ref", "")
+        scopes = item.get("scopes", [])
+        require(
+            isinstance(tid, int) and not isinstance(tid, bool) and tid > 0 and tid not in seen,
+            422,
+            "INVALID_OWNER_TELEGRAM_ID",
+        )
+        require(role in {"super_admin", "admin"}, 422, "INVALID_OWNER_ROLE")
+        require(isinstance(evidence, str) and EVIDENCE.fullmatch(evidence), 422, "INVALID_OWNER_EVIDENCE")
+        if role == "super_admin":
+            require(scopes == [] or scopes is None, 422, "INVALID_OWNER_SCOPES")
+            clean_scopes = []
+            super_count += 1
+        else:
+            require(isinstance(scopes, list) and scopes and set(scopes) <= SCOPES, 422, "INVALID_OWNER_SCOPES")
+            clean_scopes = list(dict.fromkeys(scopes))
+        seen.add(tid)
+        normalized.append({"telegram_id": tid, "role": role, "scopes": clean_scopes, "evidence_ref": evidence})
+    require(super_count >= 1, 422, "SUPER_ADMIN_REQUIRED")
+    execute("LOCK TABLE faheem_mvp.telegram_admins IN EXCLUSIVE MODE")
+    require(not one("SELECT 1 FROM faheem_mvp.telegram_admins LIMIT 1"), 409)
+    for row in normalized:
+        insert("telegram_admins", {"telegram_id": row["telegram_id"], "role": row["role"], "scopes": json_value(row["scopes"])})
+        action = "super_admin_bootstrapped" if row["role"] == "super_admin" else "admin_permissions_changed"
+        audit(action, None, row["telegram_id"], row["evidence_ref"])
+    if dry_run:
+        transaction.set_rollback(True)
+    return {
+        "dry_run": dry_run,
+        "super_admins": [r["telegram_id"] for r in normalized if r["role"] == "super_admin"],
+        "admins": [r["telegram_id"] for r in normalized if r["role"] == "admin"],
+    }
 
 
 @transaction.atomic

@@ -46,11 +46,13 @@
 1. **بوت تليغرام والأمان الإداري (`U15` / `F30`):**
    - تعبئة `TELEGRAM_BOT_TOKEN` و`TELEGRAM_WEBHOOK_SECRET` و`MVP_PUBLIC_URL` (عبر HTTPS).
    - تسجيل الـ Webhook: `python manage.py mvp telegram-webhook register` (ثم التحقق بـ `status`).
-   - تعيين المشرف الأعلى الأول ومفوضي التعافي المستقلين:
+   - تعيين المالكين الأساسيين (`@abd404404` = `6370313507` و`@KhalidSinan` = `752900071`) مباشرة عبر الملف الجاهز `deploy/admins/owners.json` (مع تفعيل `FAHEEM_ADMIN_BOOTSTRAP=True` مؤقتاً ثم إعادته إلى `False`):
      ```bash
-     python manage.py mvp bootstrap-admin <SUPER_ADMIN_TELEGRAM_ID> <EVIDENCE_REF>
+     python manage.py mvp bootstrap-owners ../../deploy/admins/owners.json --dry-run
+     python manage.py mvp bootstrap-owners ../../deploy/admins/owners.json
+     python manage.py mvp admin-status
      ```
-     ثم إضافة مفوضَين مستقلين عبر أمر تليغرام `/recovery_approver <TELEGRAM_ID> enable <EVIDENCE>`.
+     ثم إضافة مفوّضين مستقلين عبر أمر تليغرام `/recovery_approver <TELEGRAM_ID> enable <EVIDENCE>`.
 2. **مزود إثبات الهاتف السوري المجاني (`U04`):**
    - ربط مزوّد SMS العكسي أو الشريحة المعتمدة بخدمة `services/phone_verifier/` عبر متغيرات `compose.phone-verifier.yaml` (`PHONE_VERIFIER_UPSTREAM_URL` وتفعيله عبر `FAHEEM_PHONE_VERIFIER_APPROVAL`, `FAHEEM_PHONE_VERIFIER_URL`, `FAHEEM_PHONE_VERIFIER_TOKEN`).
    - التحقق من استلام إثبات الهاتف لرقم `09xxxxxxxx` واحد وإغلاق إعادة الاستخدام.

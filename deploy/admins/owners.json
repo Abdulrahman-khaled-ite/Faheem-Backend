@@ -1,0 +1,18 @@
+{
+  "owners": [
+    {
+      "username": "@abd404404",
+      "display_name": "عبدالرحمن",
+      "telegram_id": 6370313507,
+      "role": "super_admin",
+      "evidence_ref": "owner:abd404404:2026-12-25"
+    },
+    {
+      "username": "@KhalidSinan",
+      "display_name": "خالد سنان",
+      "telegram_id": 752900071,
+      "role": "super_admin",
+      "evidence_ref": "owner:khalidsinan:2026-12-25"
+    }
+  ]
+}

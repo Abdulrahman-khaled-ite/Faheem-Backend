@@ -171,7 +171,7 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         commands = parser.add_subparsers(dest="action", required=True)
-        for action in (*PERIODIC, "scheduler", "status", "metrics", "drive-preflight"):
+        for action in (*PERIODIC, "scheduler", "status", "metrics", "drive-preflight", "admin-status"):
             commands.add_parser(action)
         commands.add_parser("worker").add_argument("kind", choices=["marks", "guides"])
         commands.add_parser("telegram-webhook").add_argument("operation", choices=["status", "install", "remove"])
@@ -179,7 +179,7 @@ class Command(BaseCommand):
         admin = commands.add_parser("bootstrap-admin")
         admin.add_argument("telegram_id", type=int)
         admin.add_argument("evidence")
-        for action in ("reference-import", "roster-import", "enrollment-import", "register-root", "register-roots", "register-profile", "stage-policy"):
+        for action in ("reference-import", "roster-import", "enrollment-import", "register-root", "register-roots", "register-profile", "stage-policy", "bootstrap-owners"):
             import_parser = commands.add_parser(action)
             import_parser.add_argument("file", type=Path)
             import_parser.add_argument("--dry-run", action="store_true")
@@ -217,6 +217,8 @@ class Command(BaseCommand):
                 return encoded(operations.operational_metrics())
             elif action == "drive-preflight":
                 return encoded(verify_drive_configuration())
+            elif action == "admin-status":
+                return encoded(admin_access.admin_inventory())
             elif action == "operation-status":
                 result = operations.operation_status(options["operation_id"], include_deliveries=True)
                 if result is None:
@@ -272,6 +274,9 @@ class Command(BaseCommand):
                     return encoded(result) if options.get("dry_run") else "Faculty root registered. A publication administrator can enable it in Telegram."
                 if action == "register-roots":
                     return encoded(register_roots(payload, dry_run=bool(options.get("dry_run"))))
+                if action == "bootstrap-owners":
+                    entries = payload.get("owners") if isinstance(payload, dict) else payload
+                    return encoded(admin_access.bootstrap_owners(entries, dry_run=bool(options.get("dry_run"))))
                 result = academic.stage_policy(payload, dry_run=bool(options.get("dry_run")))
                 return encoded(result) if options.get("dry_run") else str(result)
         except Rejected as error:

@@ -31,6 +31,8 @@ service_account.json
 *.pem
 *.key
 *.p12
+deploy/secrets/
+**/deploy/secrets/
 
 # ------------------------------------------------------------------------------
 # 3. Virtual Environments
